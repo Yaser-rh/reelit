@@ -1,9 +1,12 @@
-name: Deploy to GitHub Pages
+name: Deploy Web App to GitHub Pages
 
 on:
   push:
     branches:
       - main
+    paths:
+      - 'web-app/site/**'
+      - '.github/workflows/deploy.yml'
   workflow_dispatch:
 
 permissions:
@@ -30,15 +33,15 @@ jobs:
         with:
           node-version: 20
           cache: 'npm'
-          cache-dependency-path: site/package-lock.json
+          cache-dependency-path: web-app/site/package-lock.json
 
       - name: Install dependencies
         run: npm ci
-        working-directory: site
+        working-directory: web-app/site
 
       - name: Build site (Vite + PWA)
         run: npm run build
-        working-directory: site
+        working-directory: web-app/site
 
       - name: Setup Pages
         uses: actions/configure-pages@v4
@@ -46,7 +49,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: site/dist
+          path: web-app/site/dist
 
       - name: Deploy to GitHub Pages
         id: deployment

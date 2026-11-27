@@ -24,7 +24,7 @@ desktop.ini
 *.tmp
 
 # Local UI mock, screenshots, and transition notes
-ui/
+/ui/
 UI_TRANSITION.md
 
 # Editor directories

@@ -1,102 +1,60 @@
-# 🎬 Reelit: Reddit Reels (TikTok-Style Vertical Feed)
+# 🎬 Reelit — TikTok-Style Vertical Feed for Reddit
 
-A personal TikTok/Instagram Reels style vertical video player for Reddit, powered by a lightweight Chromium extension bridge that securely proxies requests using your logged-in Reddit session cookies and automatically resolves high-definition Reddit & Redgifs videos.
+Reelit turns your Reddit feeds (**Home**, **Popular**, **All**, **Subreddits**, and **Creator Profiles**) into a fast, full-screen, OLED-dark TikTok/Reels experience with hardware-accelerated video, synced audio, Redgifs HD resolution, nested galleries, and one-tap saves & downloads.
 
-Hosted on GitHub Pages: **[https://yaser-rh.github.io/reelit/](https://yaser-rh.github.io/reelit/)**
+This repository contains **two complete editions** of Reelit:
 
----
-
-## 📱 Mobile Setup Guide (Titanium Browser / Android)
-
-### English Guide
-
-#### Step 1: Install Titanium & Add Extension
-1. Download and install **Titanium Browser** on your Android phone.
-2. Download the extension package:  
-   👉 **[reelit-extension.zip](https://github.com/Yaser-rh/reelit/raw/main/reelit-extension.zip)**
-3. **Extract / Unpack** the `.zip` file using your phone's file manager into a regular folder *(important: the folder must be unpacked)*.
-4. Open Titanium Browser, tap the menu **(⋮)** ➔ **Extensions** (or navigate to `chrome://extensions`).
-5. Toggle ON **Developer mode** (top-right corner).
-6. Tap **Load unpacked** (or `+ (from .zip/.crx/.user.js)`) and select the unpacked folder.
-7. Verify that **Reddit Reels Bridge** is loaded and enabled.
-
-#### Step 2: Log In & Install App to Home Screen (PWA)
-1. In Titanium Browser, open [reddit.com](https://www.reddit.com) (or `old.reddit.com`) and **log into your Reddit account**.
-2. Open a new tab and navigate to:  
-   👉 **`https://yaser-rh.github.io/reelit/`**
-3. Tap the menu **(⋮)** ➔ **Share and save** ➔ **Install and create shortcut** ➔ **Install**.
-4. Launch **Reelit** directly from your phone's home screen as a full-screen standalone app!
+| Edition | Folder | Best For | Key Highlights |
+| :--- | :--- | :--- | :--- |
+| **📱 Native Android App (APK)** | [`apk-app/`](./apk-app/) | Android phones (Android 8.0+) — **Recommended** | Pure Kotlin + Jetpack Compose + Media3/ExoPlayer, 3-player pre-buffering pool, in-app WebView Reddit login, Cloudflare DoH ISP bypass, native `MediaMuxer` video+audio downloads, in-app comments |
+| **🌐 Web App (PWA) + Extension** | [`web-app/`](./web-app/) | Desktop browsers (Chrome/Brave/Edge) & Titanium Browser | Vite PWA hosted on GitHub Pages + lightweight Manifest V3 companion extension bridging your logged-in Reddit cookies |
 
 ---
 
-### دليل التشغيل والتثبيت بالعربية (متصفح Titanium للأندرويد)
+## ⚡ Quick Start
 
-#### الخطوة 1: تثبيت المتصفح وتفعيل الإضافة (Extension)
-1. قم بتحميل وتثبيت متصفح **Titanium Browser** على هاتفك الأندرويد.
-2. حمّل ملف الإضافة:  
-   👉 **[reelit-extension.zip](https://github.com/Yaser-rh/reelit/raw/main/reelit-extension.zip)**
-3. قم بـ **فك الضغط (Extract / Unpack)** عن ملف الـ `.zip` باستخدام مدير الملفات بهاتفك إلى مجلد عادي *(ملاحظة مهمة: يجب فك الضغط عن الملف)*.
-4. افتح متصفح Titanium، واضغط على زر القائمة **(⋮)** ➔ ثم **الإضافات (Extensions)** (أو اذهب إلى `chrome://extensions`).
-5. فعّل خيار **وضع المطور (Developer mode)** في الزاوية العلوية.
-6. اضغط على **Load unpacked** (أو زر إضافة الامتدادات) واختر مجلد الإضافة بعد فك الضغط.
-7. تأكد من ظهور إضافة **Reddit Reels Bridge** في القائمة وأنها مفعلة.
+### 1. Native Android APK (`apk-app/`)
+- **Direct APK Download:** 👉 **[Download `reelit-release.apk` (Latest Release)](https://github.com/Yaser-rh/reelit/releases/latest/download/reelit-release.apk)**
+- Install the APK on your Android phone (Android 8.0+), open **Reelit**, and tap the top-right **Reelit logo → Sign In with Reddit** (or browse public feeds in Guest Mode).
+- Full setup, architecture, and local build instructions: **[`apk-app/README.md`](./apk-app/README.md)**
 
-#### الخطوة 2: تسجيل الدخول وتثبيت التطبيق على الشاشة الرئيسية (PWA)
-1. داخل متصفح Titanium، افتح [reddit.com](https://www.reddit.com) (أو `old.reddit.com`) و**سجّل الدخول إلى حسابك في ريديت**.
-2. افتح تبويباً جديداً (New Tab) وادخل إلى رابط الموقع:  
-   👉 **`https://yaser-rh.github.io/reelit/`**
-3. اضغط على قائمة المتصفح **(⋮)** ➔ **مشاركة وحفظ (Share and save)** ➔ **تثبيت وإنشاء اختصار (Install and create shortcut)** ➔ ثم **تثبيت (Install)**.
-4. افتح تطبيق **Reelit** الآن من شاشتك الرئيسية كتطبيق مستقل كامل الشاشة!
+### 2. Web App + Chrome Extension (`web-app/`)
+- **Live Web App (GitHub Pages):** 👉 **[https://yaser-rh.github.io/reelit/](https://yaser-rh.github.io/reelit/)**
+- **Extension Package:** 👉 **[`web-app/reelit-extension.zip`](https://github.com/Yaser-rh/reelit/raw/main/web-app/reelit-extension.zip)**
+- Full setup guide (Desktop + Android Titanium Browser in English & Arabic): **[`web-app/README.md`](./web-app/README.md)**
 
 ---
 
-## ⚙️ How It Works (Brief Overview)
+## ✨ Shared Feature Parity
 
-```
-[ Reelit PWA Frontend ] (GitHub Pages / Android App)
-        │
-        │  window.postMessage
-        ▼
-[ Companion Extension ] (Reddit Reels Bridge)
-        │
-        │  fetch with credentials: 'include'
-        ▼
-[ Reddit & Redgifs APIs ] (Logged-in cookies + HD Resolvers)
-```
+Both editions deliver the full Reelit experience:
 
-1. **Cookie-Powered Session**: The companion extension proxies API requests using your existing browser session cookies. This means Reelit displays your actual subscribed Home feed, upvotes, and saved preferences without asking for your username or password.
-2. **Universal Video & Audio Playback**: Plays high-definition Reddit videos (`v.redd.it`) with synced audio streams, and resolves Redgifs streams directly in the background.
-3. **Optimized for Mobile**: Built with vertical full-screen swipe snapping, double-tap to like, touch gesture navigation, and offline app-shell caching.
+- **Full-Screen Vertical Reels:** Edge-to-edge OLED `#000000` UI, 1-page swipe snap, single-tap Play/Pause flash, interactive progress scrubber, and 3.5s auto-hiding **Cinema Mode**.
+- **All Reddit Media Types:** Native `v.redd.it` videos (HLS + DASH audio fallback), **Redgifs** multi-strategy resolver (v2 API → parallel mobile-first CDN probes → HTML fallback + ISP preview failover), Imgur `.gifv` → `.mp4`, multi-slide Reddit **Galleries**, optimal-resolution **Images**, and formatted **Text Posts**.
+- **Complete Navigation & Discovery:** `Home`, `r/Popular`, `r/All`, live debounced subreddit search with icons & member counts, recent subreddits, dynamic sort options + `Top` timeframe chips, and **Creator Profile back-stack navigation** that restores your exact reel position on Back.
+- **Account Sync & Deduplication:** Authenticated Save/Unsave, Join Subreddit / Follow Creator with background subscription sync, `over18=1` handling, and **Home-only seen-reel deduplication** so you always get fresh reels without hiding subreddit/creator posts.
 
 ---
 
-## 💻 Desktop Quick Start (Development & PC)
+## 📁 Repository Structure
 
-1. Open Chrome, Brave, or Edge and go to `chrome://extensions`.
-2. Enable **Developer mode** and click **Load unpacked**.
-3. Select the `extension` folder in this repo.
-4. Log into Reddit in the same browser profile.
-5. Visit [https://yaser-rh.github.io/reelit/](https://yaser-rh.github.io/reelit/) (or run `npm run dev` in `site/`).
-
----
-
-## 📁 Project Structure
-
-```
+```text
 reelit/
-├── extension/                 # Companion Chrome Extension (Manifest V3)
-│   ├── manifest.json          # Permissions & GitHub Pages content script matches
-│   ├── background.js          # Service worker (Reddit fetch & Redgifs resolver)
-│   └── content.js             # Window postMessage bridge
-├── site/                      # Vite Frontend Web App (PWA)
-│   ├── index.html             # Shell with header, feed, and status modals
-│   ├── main.js                # App entrypoint and UI event binding
-│   ├── bridge.js              # Promise-based extension communication bridge
-│   ├── reddit.js              # Reddit JSON client and media classifier
-│   ├── feed.js                # Scroll-snap controller & video/audio player
-│   ├── styles.css             # Full-screen dark mode TikTok UI styling
-│   └── vite.config.js         # Vite configuration & vite-plugin-pwa setup
-├── reelit-extension.zip       # Ready-to-install extension package for mobile
-├── .github/workflows/         # Automated GitHub Actions deployment to Pages
-└── README.md
+├── README.md                           # ← You are here (Overview of both editions)
+├── apk-app/                            # Native Android App (Kotlin + Compose + Media3)
+│   ├── README.md                       # Android installation, architecture & build guide
+│   ├── ANDROID_IMPLEMENTATION_PLAN.md  # Full technical implementation plan
+│   ├── app/                            # Android application module (com.reelit.app)
+│   └── gradlew / gradlew.bat           # Gradle 8.10.2 wrapper
+├── web-app/                            # Web PWA + Companion Chrome Extension
+│   ├── README.md                       # Web & Titanium Browser guide (EN + AR)
+│   ├── site/                           # Vite + PWA frontend
+│   ├── extension/                      # Manifest V3 Reddit Reels Bridge extension
+│   ├── reelit-extension.zip            # Packaged extension for mobile browsers
+│   ├── CURRENT_BUGS.md                 # Web app known invariants & bug history
+│   ├── FUTURE_UPDATES.md               # Web app feature roadmap
+│   └── IMPLEMENTATION_LOG.md           # Web app development log
+└── .github/workflows/
+    ├── deploy.yml                      # Auto-deploys web-app/site to GitHub Pages
+    └── android-apk.yml                 # Builds apk-app/ Android APK in CI
 ```
