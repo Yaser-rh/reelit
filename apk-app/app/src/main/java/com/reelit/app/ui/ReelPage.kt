@@ -1,6 +1,7 @@
 package com.reelit.app.ui
 
 import android.annotation.SuppressLint
+import android.os.Build
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.webkit.WebView
@@ -18,16 +19,18 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -43,6 +46,8 @@ import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -54,6 +59,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,27 +72,25 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
 import com.reelit.app.R
-import com.reelit.app.ReelitApp
+import com.reelit.app.auth.SessionManager
 import com.reelit.app.data.FeedType
 import com.reelit.app.data.GallerySlide
 import com.reelit.app.data.MediaType
@@ -102,12 +106,14 @@ import kotlinx.coroutines.delay
 fun ReelPage(
     pageIndex: Int,
     item: ReelItem,
+    isCurrentPage: Boolean,
     isActive: Boolean,
     isMuted: Boolean,
     cinemaHidden: Boolean,
     feedType: FeedType,
     isSubredditJoined: Boolean,
     playerPool: ReelPlayerPool,
+    rebindToken: Long = 0L,
     onUserInteraction: () -> Unit,
     onPlayingStateChanged: (Boolean) -> Unit,
     onScrubbingChanged: (Boolean) -> Unit,
@@ -124,6 +130,10 @@ fun ReelPage(
     var flashIcon by remember(item.id) { mutableStateOf<ImageVector?>(null) }
     var flashToken by remember(item.id) { mutableLongStateOf(0L) }
     var titleExpanded by remember(item.id) { mutableStateOf(false) }
+    val latestItem by rememberUpdatedState(item)
+    val latestCinemaHidden by rememberUpdatedState(cinemaHidden)
+    val latestIsActive by rememberUpdatedState(isActive)
+    val latestPageIndex by rememberUpdatedState(pageIndex)
 
     val chromeAlpha by animateFloatAsState(
         targetValue = if (cinemaHidden) 0f else 1f,
@@ -139,9 +149,9 @@ fun ReelPage(
         }
     }
 
-    // Reset userPaused when swiping away
-    LaunchedEffect(isActive) {
-        if (!isActive) {
+    // Reset userPaused ONLY when swiping off the page (preserve pause across sheets/background)
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage) {
             userPaused = false
         }
     }
@@ -157,7 +167,7 @@ fun ReelPage(
             .fillMaxSize()
             .background(radialBackground)
     ) {
-        // Subtle ambient backdrop ONLY for the active reel (saves GPU off-screen)
+        // Subtle ambient backdrop ONLY on Android 12+ (API 31+) where Modifier.blur is supported
         val backdropUrl = remember(item.id, item.thumbnailUrl, item.imageUrl, item.gallerySlides) {
             when (item.mediaType) {
                 MediaType.IMAGE -> item.thumbnailUrl ?: item.imageUrl
@@ -166,7 +176,7 @@ fun ReelPage(
                 MediaType.TEXT -> null
             }
         }
-        if (isActive && !backdropUrl.isNullOrBlank()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isActive && !backdropUrl.isNullOrBlank()) {
             AsyncImage(
                 model = backdropUrl,
                 contentDescription = null,
@@ -185,11 +195,19 @@ fun ReelPage(
         var isScrubbing by remember(item.id) { mutableStateOf(false) }
         var scrubFraction by remember(item.id) { mutableFloatStateOf(0f) }
 
+        LaunchedEffect(isActive) {
+            if (!isActive && isScrubbing) {
+                isScrubbing = false
+                onScrubbingChanged(false)
+            }
+        }
+
         when (item.mediaType) {
             MediaType.VIDEO, MediaType.REDGIFS -> {
                 if (item.sourceType == SourceType.REDGIFS_IFRAME && !item.embedUrl.isNullOrBlank()) {
                     RedgifsIframeFallback(
                         embedUrl = item.embedUrl,
+                        isActive = isActive,
                         modifier = Modifier.fillMaxSize()
                     )
                     LaunchedEffect(isActive) {
@@ -197,12 +215,21 @@ fun ReelPage(
                     }
                 } else {
                     val player = remember(pageIndex) { playerPool.playerForPage(pageIndex) }
-                    var firstFrameRendered by remember(item.id, item.videoUrl, item.hlsUrl) {
+                    var firstFrameRendered by remember(item.id, item.videoUrl, item.hlsUrl, rebindToken) {
                         mutableStateOf(false)
                     }
-                    var isBuffering by remember(item.id) { mutableStateOf(true) }
+                    var isBuffering by remember(item.id, rebindToken) { mutableStateOf(true) }
+                    var hasPlaybackError by remember(item.id, item.videoUrl, item.hlsUrl, rebindToken) {
+                        mutableStateOf(false)
+                    }
 
-                    // Bind/update ExoPlayer slot whenever active state, source URL, mute, or pause changes
+                    DisposableEffect(pageIndex, item.id) {
+                        onDispose {
+                            playerPool.unbindPageIfMatches(pageIndex, item.id)
+                        }
+                    }
+
+                    // Bind/update ExoPlayer slot whenever active state, source URL, mute, pause, or rebind changes
                     LaunchedEffect(
                         pageIndex,
                         item.id,
@@ -211,7 +238,8 @@ fun ReelPage(
                         item.sourceType,
                         isActive,
                         isMuted,
-                        userPaused
+                        userPaused,
+                        rebindToken
                     ) {
                         playerPool.bindPage(
                             pageIndex = pageIndex,
@@ -221,19 +249,48 @@ fun ReelPage(
                             userPaused = userPaused,
                             onPlaybackError = onPlaybackError
                         )
+                        if (playerPool.isSlotBoundTo(pageIndex, item.id)) {
+                            val st = player.playbackState
+                            isBuffering = st == Player.STATE_BUFFERING
+                            if (st == Player.STATE_READY && player.videoSize.width > 0) {
+                                firstFrameRendered = true
+                            }
+                            hasPlaybackError = playerPool.hasTerminalError(pageIndex, item.id)
+                            if (isActive) {
+                                onPlayingStateChanged(player.isPlaying)
+                            }
+                        }
                     }
 
-                    // Listen for player state & first frame
-                    DisposableEffect(player, item.id, isActive) {
+                    // Listen for player state & first frame, syncing immediately on attach
+                    DisposableEffect(player, pageIndex, item.id, isActive, rebindToken) {
+                        if (playerPool.isSlotBoundTo(pageIndex, item.id)) {
+                            val st = player.playbackState
+                            isBuffering = st == Player.STATE_BUFFERING
+                            if (st == Player.STATE_READY && player.videoSize.width > 0) {
+                                firstFrameRendered = true
+                            }
+                            hasPlaybackError = playerPool.hasTerminalError(pageIndex, item.id)
+                            if (isActive) {
+                                onPlayingStateChanged(player.isPlaying)
+                            }
+                        }
+
                         val listener = object : Player.Listener {
                             override fun onRenderedFirstFrame() {
+                                if (!playerPool.isSlotBoundTo(pageIndex, item.id)) return
                                 firstFrameRendered = true
+                                hasPlaybackError = false
                             }
 
                             override fun onPlaybackStateChanged(playbackState: Int) {
+                                if (!playerPool.isSlotBoundTo(pageIndex, item.id)) return
                                 isBuffering = playbackState == Player.STATE_BUFFERING
-                                if (playbackState == Player.STATE_READY && player.videoSize.width > 0) {
-                                    firstFrameRendered = true
+                                if (playbackState == Player.STATE_READY) {
+                                    hasPlaybackError = false
+                                    if (player.videoSize.width > 0) {
+                                        firstFrameRendered = true
+                                    }
                                 }
                                 if (isActive) {
                                     onPlayingStateChanged(player.isPlaying)
@@ -241,8 +298,24 @@ fun ReelPage(
                             }
 
                             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                                if (!playerPool.isSlotBoundTo(pageIndex, item.id)) return
+                                if (isPlaying) {
+                                    hasPlaybackError = false
+                                }
                                 if (isActive) {
                                     onPlayingStateChanged(isPlaying)
+                                }
+                            }
+
+                            override fun onPlayerError(error: PlaybackException) {
+                                if (!playerPool.isSlotBoundTo(pageIndex, item.id)) return
+                                val terminal = playerPool.hasTerminalError(pageIndex, item.id)
+                                hasPlaybackError = terminal
+                                if (terminal) {
+                                    isBuffering = false
+                                    if (isActive) {
+                                        onPlayingStateChanged(false)
+                                    }
                                 }
                             }
                         }
@@ -253,10 +326,10 @@ fun ReelPage(
                     }
 
                     // Poll scrubber position smoothly while active
-                    LaunchedEffect(isActive, player, item.id) {
+                    LaunchedEffect(isActive, player, item.id, rebindToken) {
                         if (!isActive) return@LaunchedEffect
                         while (true) {
-                            if (!isScrubbing) {
+                            if (!isScrubbing && playerPool.isSlotBoundTo(pageIndex, item.id)) {
                                 val rawDuration = player.duration
                                 if (rawDuration > 0L && rawDuration != androidx.media3.common.C.TIME_UNSET) {
                                     durationMs = rawDuration
@@ -271,15 +344,19 @@ fun ReelPage(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(item.id, isActive) {
+                            .pointerInput(item.id) {
                                 detectTapGestures(
                                     onTap = {
-                                        onUserInteraction()
-                                        if (isActive && (!item.videoUrl.isNullOrBlank() || !item.hlsUrl.isNullOrBlank())) {
-                                            userPaused = !userPaused
-                                            playerPool.setActivePlayWhenReady(pageIndex, !userPaused)
-                                            flashIcon = if (userPaused) Icons.Default.Pause else Icons.Default.PlayArrow
-                                            flashToken = System.nanoTime()
+                                        if (latestCinemaHidden) {
+                                            onUserInteraction()
+                                        } else {
+                                            onUserInteraction()
+                                            if (latestIsActive && (!latestItem.videoUrl.isNullOrBlank() || !latestItem.hlsUrl.isNullOrBlank())) {
+                                                userPaused = !userPaused
+                                                playerPool.setActivePlayWhenReady(latestPageIndex, !userPaused)
+                                                flashIcon = if (userPaused) Icons.Default.Pause else Icons.Default.PlayArrow
+                                                flashToken = System.nanoTime()
+                                            }
                                         }
                                     }
                                 )
@@ -301,6 +378,9 @@ fun ReelPage(
                                         view.player = player
                                     }
                                 },
+                                onRelease = { view ->
+                                    view.player = null
+                                },
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -315,8 +395,43 @@ fun ReelPage(
                             )
                         }
 
-                        // Buffering / Redgifs resolving spinner
-                        if (isActive && (item.sourceType == SourceType.REDGIFS_PENDING || (isBuffering && !userPaused))) {
+                        // Playback error overlay with Retry button, or buffering spinner
+                        if (isActive && hasPlaybackError && item.sourceType != SourceType.REDGIFS_PENDING) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(ReelitColors.MenuSurface)
+                                    .border(1.dp, ReelitColors.GlassBorder, RoundedCornerShape(20.dp))
+                                    .padding(horizontal = 24.dp, vertical = 18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    text = "Couldn't play video",
+                                    color = ReelitColors.TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Button(
+                                    onClick = {
+                                        onUserInteraction()
+                                        hasPlaybackError = false
+                                        isBuffering = true
+                                        userPaused = false
+                                        playerPool.retryPage(pageIndex)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ReelitColors.Orange),
+                                    shape = RoundedCornerShape(14.dp)
+                                ) {
+                                    Text(
+                                        text = "Retry",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        } else if (isActive && (item.sourceType == SourceType.REDGIFS_PENDING || (isBuffering && !userPaused))) {
                             CircularProgressIndicator(
                                 color = ReelitColors.Orange,
                                 strokeWidth = 3.dp,
@@ -330,20 +445,27 @@ fun ReelPage(
             }
 
             MediaType.GALLERY -> {
-                LaunchedEffect(isActive) {
-                    if (isActive) onPlayingStateChanged(false)
-                }
                 GalleryMediaContent(
+                    pageIndex = pageIndex,
+                    itemId = item.id,
                     slides = item.gallerySlides,
                     isActive = isActive,
                     isMuted = isMuted,
                     userPaused = userPaused,
+                    playerPool = playerPool,
+                    rebindToken = rebindToken,
+                    onPlayingStateChanged = onPlayingStateChanged,
                     onTogglePause = {
-                        onUserInteraction()
-                        userPaused = !userPaused
-                        flashIcon = if (userPaused) Icons.Default.Pause else Icons.Default.PlayArrow
-                        flashToken = System.nanoTime()
+                        if (latestCinemaHidden) {
+                            onUserInteraction()
+                        } else {
+                            onUserInteraction()
+                            userPaused = !userPaused
+                            flashIcon = if (userPaused) Icons.Default.Pause else Icons.Default.PlayArrow
+                            flashToken = System.nanoTime()
+                        }
                     },
+                    onResetPause = { userPaused = false },
                     onSlideChanged = onGallerySlideChanged,
                     onUserInteraction = onUserInteraction
                 )
@@ -624,6 +746,10 @@ fun ReelPage(
                         isScrubbing = false
                         onScrubbingChanged(false)
                         onUserInteraction()
+                    },
+                    onScrubCancel = {
+                        isScrubbing = false
+                        onScrubbingChanged(false)
                     }
                 )
             }
@@ -680,13 +806,30 @@ private fun VideoScrubberBar(
     modifier: Modifier = Modifier,
     onScrubStart: (Float) -> Unit,
     onScrubMove: (Float) -> Unit,
-    onScrubEnd: (Float) -> Unit
+    onScrubEnd: (Float) -> Unit,
+    onScrubCancel: () -> Unit
 ) {
     var widthPx by remember { mutableFloatStateOf(1f) }
     val safeDuration = durationMs.coerceAtLeast(0L)
+    val latestDuration by rememberUpdatedState(safeDuration)
+    val latestOnScrubStart by rememberUpdatedState(onScrubStart)
+    val latestOnScrubMove by rememberUpdatedState(onScrubMove)
+    val latestOnScrubEnd by rememberUpdatedState(onScrubEnd)
+    val latestOnScrubCancel by rememberUpdatedState(onScrubCancel)
+
     val playFraction = if (safeDuration > 0L) (positionMs.toFloat() / safeDuration).coerceIn(0f, 1f) else 0f
     val bufferedFraction = if (safeDuration > 0L) (bufferedMs.toFloat() / safeDuration).coerceIn(0f, 1f) else 0f
     var lastDragFraction by remember { mutableFloatStateOf(playFraction) }
+    var isDragging by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isDragging) {
+                isDragging = false
+                latestOnScrubCancel()
+            }
+        }
+    }
 
     Column(modifier = modifier) {
         Row(
@@ -705,45 +848,56 @@ private fun VideoScrubberBar(
             )
         }
 
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(28.dp)
                 .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
-                .pointerInput(safeDuration) {
+                .pointerInput(Unit) {
                     detectTapGestures { offset ->
-                        if (safeDuration > 0L) {
+                        if (latestDuration > 0L) {
                             val f = (offset.x / widthPx).coerceIn(0f, 1f)
-                            onScrubStart(f)
-                            onScrubEnd(f)
+                            latestOnScrubStart(f)
+                            latestOnScrubEnd(f)
                         }
                     }
                 }
-                .pointerInput(safeDuration) {
+                .pointerInput(Unit) {
                     detectHorizontalDragGestures(
                         onDragStart = { offset ->
-                            if (safeDuration > 0L) {
+                            if (latestDuration > 0L) {
                                 val f = (offset.x / widthPx).coerceIn(0f, 1f)
                                 lastDragFraction = f
-                                onScrubStart(f)
+                                isDragging = true
+                                latestOnScrubStart(f)
                             }
                         },
                         onHorizontalDrag = { change, _ ->
-                            if (safeDuration > 0L) {
+                            if (isDragging && latestDuration > 0L) {
                                 change.consume()
                                 val f = (change.position.x / widthPx).coerceIn(0f, 1f)
                                 lastDragFraction = f
-                                onScrubMove(f)
+                                latestOnScrubMove(f)
                             }
                         },
                         onDragEnd = {
-                            if (safeDuration > 0L) {
-                                onScrubEnd(lastDragFraction)
+                            if (isDragging) {
+                                isDragging = false
+                                if (latestDuration > 0L) {
+                                    latestOnScrubEnd(lastDragFraction)
+                                } else {
+                                    latestOnScrubCancel()
+                                }
                             }
                         },
                         onDragCancel = {
-                            if (safeDuration > 0L) {
-                                onScrubEnd(lastDragFraction)
+                            if (isDragging) {
+                                isDragging = false
+                                if (latestDuration > 0L) {
+                                    latestOnScrubEnd(lastDragFraction)
+                                } else {
+                                    latestOnScrubCancel()
+                                }
                             }
                         }
                     )
@@ -774,39 +928,55 @@ private fun VideoScrubberBar(
                     .clip(RoundedCornerShape(2.dp))
                     .background(ReelitColors.Orange)
             )
-            // Thumb dot
+            // Thumb dot positioned cleanly across the full track width
+            val thumbTravel = (maxWidth - 12.dp).coerceAtLeast(0.dp)
+            val thumbOffset = ((maxWidth - 12.dp) * playFraction).coerceIn(0.dp, thumbTravel)
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(playFraction.coerceAtLeast(0.001f))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .size(12.dp)
-                        .clip(CircleShape)
-                        .background(Color.White)
-                )
-            }
+                    .offset(x = thumbOffset)
+                    .size(12.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
         }
     }
 }
 
 @Composable
 private fun GalleryMediaContent(
+    pageIndex: Int,
+    itemId: String,
     slides: List<GallerySlide>,
     isActive: Boolean,
     isMuted: Boolean,
     userPaused: Boolean,
+    playerPool: ReelPlayerPool,
+    rebindToken: Long,
+    onPlayingStateChanged: (Boolean) -> Unit,
     onTogglePause: () -> Unit,
+    onResetPause: () -> Unit,
     onSlideChanged: (Int) -> Unit,
     onUserInteraction: () -> Unit
 ) {
-    if (slides.isEmpty()) return
+    if (slides.isEmpty()) {
+        LaunchedEffect(isActive) {
+            if (isActive) onPlayingStateChanged(false)
+        }
+        return
+    }
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { slides.size })
+
+    LaunchedEffect(pagerState.currentPage) {
+        onResetPause()
+    }
 
     LaunchedEffect(pagerState.currentPage, isActive) {
         if (isActive) {
             onSlideChanged(pagerState.currentPage)
+            val currentSlide = slides.getOrNull(pagerState.currentPage)
+            if (currentSlide?.mp4Url.isNullOrBlank()) {
+                onPlayingStateChanged(false)
+            }
         }
     }
 
@@ -821,11 +991,18 @@ private fun GalleryMediaContent(
 
             if (!slide.mp4Url.isNullOrBlank()) {
                 GalleryMp4Slide(
+                    pageIndex = pageIndex,
+                    itemId = itemId,
                     slide = slide,
                     isSlideActive = isSlideActive,
                     isMuted = isMuted,
                     userPaused = userPaused,
-                    onTap = onTogglePause
+                    playerPool = playerPool,
+                    rebindToken = rebindToken,
+                    onPlayingStateChanged = onPlayingStateChanged,
+                    onTap = onTogglePause,
+                    onResetPause = onResetPause,
+                    onUserInteraction = onUserInteraction
                 )
             } else {
                 Box(
@@ -851,7 +1028,8 @@ private fun GalleryMediaContent(
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 92.dp)
+                    .statusBarsPadding()
+                    .padding(top = 56.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0x66000000))
                     .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -877,44 +1055,128 @@ private fun GalleryMediaContent(
 @OptIn(UnstableApi::class)
 @Composable
 private fun GalleryMp4Slide(
+    pageIndex: Int,
+    itemId: String,
     slide: GallerySlide,
     isSlideActive: Boolean,
     isMuted: Boolean,
     userPaused: Boolean,
-    onTap: () -> Unit
+    playerPool: ReelPlayerPool,
+    rebindToken: Long,
+    onPlayingStateChanged: (Boolean) -> Unit,
+    onTap: () -> Unit,
+    onResetPause: () -> Unit,
+    onUserInteraction: () -> Unit
 ) {
-    val context = LocalContext.current
-    val player = remember(slide.mp4Url) {
-        val app = context.applicationContext as ReelitApp
-        val dataSourceFactory = OkHttpDataSource.Factory { request ->
-            app.networkModule.getMediaClient().newCall(request)
-        }
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .build()
-            .apply {
-                repeatMode = Player.REPEAT_MODE_ONE
-                setMediaItem(MediaItem.fromUri(slide.mp4Url!!))
-                prepare()
+    val mp4Url = slide.mp4Url ?: return
+    val mediaKey = remember(itemId, slide.id) { "${itemId}_${slide.id}" }
+    val player = remember(pageIndex) { playerPool.playerForPage(pageIndex) }
+    val latestOnTap by rememberUpdatedState(onTap)
+
+    var firstFrameRendered by remember(mediaKey, mp4Url, rebindToken) { mutableStateOf(false) }
+    var isBuffering by remember(mediaKey, mp4Url, rebindToken) { mutableStateOf(true) }
+    var hasPlaybackError by remember(mediaKey, mp4Url, rebindToken) { mutableStateOf(false) }
+
+    LaunchedEffect(pageIndex, mediaKey, mp4Url, isSlideActive, isMuted, userPaused, rebindToken) {
+        if (isSlideActive) {
+            playerPool.bindDirectMedia(
+                pageIndex = pageIndex,
+                mediaKey = mediaKey,
+                url = mp4Url,
+                isActive = true,
+                isMuted = isMuted,
+                userPaused = userPaused,
+                hasAudio = false
+            )
+            if (playerPool.isSlotBoundTo(pageIndex, mediaKey)) {
+                val st = player.playbackState
+                isBuffering = st == Player.STATE_BUFFERING
+                if (st == Player.STATE_READY && player.videoSize.width > 0) {
+                    firstFrameRendered = true
+                }
+                hasPlaybackError = playerPool.hasTerminalError(pageIndex, mediaKey)
+                onPlayingStateChanged(player.isPlaying)
             }
-    }
-
-    LaunchedEffect(isSlideActive, isMuted, userPaused) {
-        player.volume = if (isMuted) 0f else 1f
-        player.playWhenReady = isSlideActive && !userPaused
-    }
-
-    DisposableEffect(player) {
-        onDispose {
-            player.release()
+        } else {
+            firstFrameRendered = false
+            isBuffering = true
+            hasPlaybackError = false
+            playerPool.unbindPageIfMatches(pageIndex, mediaKey)
         }
     }
+
+    DisposableEffect(player, pageIndex, mediaKey, isSlideActive, rebindToken) {
+        if (isSlideActive && playerPool.isSlotBoundTo(pageIndex, mediaKey)) {
+            val st = player.playbackState
+            isBuffering = st == Player.STATE_BUFFERING
+            if (st == Player.STATE_READY && player.videoSize.width > 0) {
+                firstFrameRendered = true
+            }
+            hasPlaybackError = playerPool.hasTerminalError(pageIndex, mediaKey)
+            onPlayingStateChanged(player.isPlaying)
+        }
+        val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (!playerPool.isSlotBoundTo(pageIndex, mediaKey)) return
+                firstFrameRendered = true
+                hasPlaybackError = false
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (!playerPool.isSlotBoundTo(pageIndex, mediaKey)) return
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    hasPlaybackError = false
+                    if (player.videoSize.width > 0) {
+                        firstFrameRendered = true
+                    }
+                }
+                if (isSlideActive) {
+                    onPlayingStateChanged(player.isPlaying)
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!playerPool.isSlotBoundTo(pageIndex, mediaKey)) return
+                if (isPlaying) {
+                    hasPlaybackError = false
+                }
+                if (isSlideActive) {
+                    onPlayingStateChanged(isPlaying)
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (!playerPool.isSlotBoundTo(pageIndex, mediaKey)) return
+                val terminal = playerPool.hasTerminalError(pageIndex, mediaKey)
+                hasPlaybackError = terminal
+                if (terminal) {
+                    isBuffering = false
+                    if (isSlideActive) {
+                        onPlayingStateChanged(false)
+                    }
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+        }
+    }
+
+    DisposableEffect(pageIndex, mediaKey) {
+        onDispose {
+            playerPool.unbindPageIfMatches(pageIndex, mediaKey)
+        }
+    }
+
+    val attachedPlayer = if (isSlideActive) player else null
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .pointerInput(slide.id) {
-                detectTapGestures(onTap = { onTap() })
+                detectTapGestures(onTap = { latestOnTap() })
             }
     ) {
         AndroidView(
@@ -924,11 +1186,73 @@ private fun GalleryMp4Slide(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
-                    this.player = player
+                    this.player = attachedPlayer
                 }
+            },
+            update = { view ->
+                if (view.player !== attachedPlayer) {
+                    view.player = attachedPlayer
+                }
+            },
+            onRelease = { view ->
+                view.player = null
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        if ((!firstFrameRendered || !isSlideActive) && !slide.safePosterUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = slide.safePosterUrl,
+                contentDescription = slide.caption,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        if (isSlideActive && hasPlaybackError) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(ReelitColors.MenuSurface)
+                    .border(1.dp, ReelitColors.GlassBorder, RoundedCornerShape(20.dp))
+                    .padding(horizontal = 24.dp, vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Couldn't play video",
+                    color = ReelitColors.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Button(
+                    onClick = {
+                        onUserInteraction()
+                        hasPlaybackError = false
+                        isBuffering = true
+                        onResetPause()
+                        playerPool.retryPage(pageIndex)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ReelitColors.Orange),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text(
+                        text = "Retry",
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        } else if (isSlideActive && isBuffering && !userPaused) {
+            CircularProgressIndicator(
+                color = ReelitColors.Orange,
+                strokeWidth = 3.dp,
+                modifier = Modifier
+                    .size(38.dp)
+                    .align(Alignment.Center)
+            )
+        }
     }
 }
 
@@ -943,7 +1267,9 @@ private fun TextPostCard(
             .pointerInput(item.id) {
                 detectTapGestures(onTap = { onUserInteraction() })
             }
-            .padding(horizontal = 20.dp, vertical = 104.dp),
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(start = 20.dp, end = 20.dp, top = 68.dp, bottom = 88.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -976,30 +1302,95 @@ private fun TextPostCard(
     }
 }
 
-private fun renderBasicMarkdown(raw: String): AnnotatedString {
-    val tokenRegex = Regex("(\\*\\*[^*]+\\*\\*|\\*[^*]+\\*)")
-    return buildAnnotatedString {
-        var cursor = 0
-        for (match in tokenRegex.findAll(raw)) {
-            if (match.range.first > cursor) {
-                append(raw.substring(cursor, match.range.first))
-            }
-            val token = match.value
-            if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
-                withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = Color.White)) {
-                    append(token.substring(2, token.length - 2))
-                }
-            } else if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
-                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                    append(token.substring(1, token.length - 1))
-                }
-            } else {
-                append(token)
-            }
-            cursor = match.range.last + 1
+private val MARKDOWN_HEADING_REGEX = Regex("^(#{1,6})\\s+(.*)$")
+private val MARKDOWN_QUOTE_REGEX = Regex("^>\\s?(.*)$")
+private val MARKDOWN_INLINE_REGEX = Regex(
+    "\\[([^\\]]+)\\]\\(([^)\\s]+)\\)|\\*\\*([^*]+)\\*\\*|~~([^~]+)~~|`([^`]+)`|\\*([^*]+)\\*"
+)
+
+private fun AnnotatedString.Builder.appendInlineMarkdown(line: String) {
+    var cursor = 0
+    for (match in MARKDOWN_INLINE_REGEX.findAll(line)) {
+        if (match.range.first > cursor) {
+            append(line.substring(cursor, match.range.first))
         }
-        if (cursor < raw.length) {
-            append(raw.substring(cursor))
+        when {
+            match.groups[1] != null -> {
+                withStyle(
+                    SpanStyle(
+                        color = ReelitColors.DownloadBlue,
+                        textDecoration = TextDecoration.Underline
+                    )
+                ) {
+                    append(match.groups[1]!!.value)
+                }
+            }
+            match.groups[3] != null -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = Color.White)) {
+                    append(match.groups[3]!!.value)
+                }
+            }
+            match.groups[4] != null -> {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
+                    append(match.groups[4]!!.value)
+                }
+            }
+            match.groups[5] != null -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFFE2E8F0),
+                        background = Color(0x33FFFFFF)
+                    )
+                ) {
+                    append(match.groups[5]!!.value)
+                }
+            }
+            match.groups[6] != null -> {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    append(match.groups[6]!!.value)
+                }
+            }
+            else -> append(match.value)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < line.length) {
+        append(line.substring(cursor))
+    }
+}
+
+private fun renderBasicMarkdown(raw: String): AnnotatedString {
+    val lines = raw.replace("\r\n", "\n").split('\n')
+    return buildAnnotatedString {
+        lines.forEachIndexed { index, line ->
+            if (index > 0) append('\n')
+            val headingMatch = MARKDOWN_HEADING_REGEX.matchEntire(line)
+            val quoteMatch = if (headingMatch == null) MARKDOWN_QUOTE_REGEX.matchEntire(line) else null
+            when {
+                headingMatch != null -> {
+                    val level = headingMatch.groupValues[1].length
+                    val content = headingMatch.groupValues[2]
+                    withStyle(
+                        SpanStyle(
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            fontSize = if (level == 1) 17.sp else 15.sp
+                        )
+                    ) {
+                        appendInlineMarkdown(content)
+                    }
+                }
+                quoteMatch != null -> {
+                    withStyle(SpanStyle(color = ReelitColors.Orange, fontWeight = FontWeight.Bold)) {
+                        append("│ ")
+                    }
+                    withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = ReelitColors.TextSecondary)) {
+                        appendInlineMarkdown(quoteMatch.groupValues[1])
+                    }
+                }
+                else -> appendInlineMarkdown(line)
+            }
         }
     }
 }
@@ -1008,15 +1399,17 @@ private fun renderBasicMarkdown(raw: String): AnnotatedString {
 @Composable
 private fun RedgifsIframeFallback(
     embedUrl: String,
+    isActive: Boolean,
     modifier: Modifier = Modifier
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            webViewRef?.stopLoading()
-            webViewRef?.destroy()
-            webViewRef = null
+    LaunchedEffect(isActive, webViewRef) {
+        val webView = webViewRef ?: return@LaunchedEffect
+        if (isActive) {
+            webView.onResume()
+        } else {
+            webView.onPause()
         }
     }
 
@@ -1027,10 +1420,28 @@ private fun RedgifsIframeFallback(
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
+                settings.userAgentString = SessionManager.MOBILE_CHROME_USER_AGENT
                 webViewClient = WebViewClient()
+                tag = embedUrl
                 loadUrl(embedUrl)
+                if (!isActive) {
+                    onPause()
+                }
                 webViewRef = this
             }
+        },
+        update = { view ->
+            if (view.tag != embedUrl) {
+                view.tag = embedUrl
+                view.loadUrl(embedUrl)
+            }
+        },
+        onRelease = { view ->
+            view.onPause()
+            view.stopLoading()
+            view.webViewClient = WebViewClient()
+            view.destroy()
+            webViewRef = null
         },
         modifier = modifier
     )

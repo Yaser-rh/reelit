@@ -275,7 +275,7 @@ fun FeedSortSheet(
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = {
                     Text(
-                        text = "Search subreddits...",
+                        text = "Search subreddits or u/user...",
                         color = ReelitColors.TextMuted,
                         fontSize = 14.sp
                     )
@@ -317,12 +317,15 @@ fun FeedSortSheet(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(
                     onDone = {
-                        val cleaned = searchQuery
-                            .trim()
-                            .replace(Regex("^/?r/", RegexOption.IGNORE_CASE), "")
-                            .trim('/')
+                        val (isUserQuery, cleaned) = parseDirectFeedQuery(searchQuery)
                         if (cleaned.isNotBlank()) {
-                            onSelectFeed(FeedTarget.subreddit(cleaned))
+                            onSelectFeed(
+                                if (isUserQuery) {
+                                    FeedTarget.user(cleaned)
+                                } else {
+                                    FeedTarget.subreddit(cleaned)
+                                }
+                            )
                             onDismiss()
                         }
                     }
@@ -341,12 +344,9 @@ fun FeedSortSheet(
             // Search Results List
             if (searchQuery.isNotBlank()) {
                 Spacer(modifier = Modifier.height(10.dp))
-                val cleanedQuery = searchQuery
-                    .trim()
-                    .replace(Regex("^/?r/", RegexOption.IGNORE_CASE), "")
-                    .trim('/')
+                val (isUserQuery, cleanedQuery) = parseDirectFeedQuery(searchQuery)
 
-                if (isSearching && searchResults.isEmpty()) {
+                if (isSearching && searchResults.isEmpty() && !isUserQuery) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -366,7 +366,7 @@ fun FeedSortSheet(
                             fontSize = 13.sp
                         )
                     }
-                } else if (searchResults.isNotEmpty()) {
+                } else if (!isUserQuery && searchResults.isNotEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = ReelitColors.GlassButtonBg,
@@ -392,9 +392,16 @@ fun FeedSortSheet(
                         }
                     }
                 } else if (cleanedQuery.isNotBlank()) {
+                    val prefix = if (isUserQuery) "u/" else "r/"
                     Surface(
                         onClick = {
-                            onSelectFeed(FeedTarget.subreddit(cleanedQuery))
+                            onSelectFeed(
+                                if (isUserQuery) {
+                                    FeedTarget.user(cleanedQuery)
+                                } else {
+                                    FeedTarget.subreddit(cleanedQuery)
+                                }
+                            )
                             onDismiss()
                         },
                         shape = RoundedCornerShape(12.dp),
@@ -417,14 +424,14 @@ fun FeedSortSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "r/",
+                                    text = prefix,
                                     color = Color.White,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
                             Text(
-                                text = "Open r/$cleanedQuery",
+                                text = "Open $prefix$cleanedQuery",
                                 color = ReelitColors.TextPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium
@@ -798,4 +805,16 @@ private fun sortIcon(sort: SortOption): ImageVector = when (sort) {
     SortOption.NEW -> Icons.Rounded.Schedule
     SortOption.TOP -> Icons.Rounded.EmojiEvents
     SortOption.RISING -> Icons.AutoMirrored.Rounded.TrendingUp
+}
+
+private fun parseDirectFeedQuery(rawQuery: String): Pair<Boolean, String> {
+    val trimmed = rawQuery.trim()
+    val isUserQuery = trimmed.startsWith("u/", ignoreCase = true) ||
+        trimmed.startsWith("/u/", ignoreCase = true)
+    val cleaned = if (isUserQuery) {
+        trimmed.replace(Regex("^/?u/", RegexOption.IGNORE_CASE), "").trim('/')
+    } else {
+        trimmed.replace(Regex("^/?r/", RegexOption.IGNORE_CASE), "").trim('/')
+    }
+    return isUserQuery to cleaned
 }

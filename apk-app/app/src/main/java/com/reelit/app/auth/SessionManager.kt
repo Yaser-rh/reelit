@@ -2,6 +2,9 @@ package com.reelit.app.auth
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
 import android.webkit.CookieManager
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -13,8 +16,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.Cookie
+import java.security.KeyStore
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SessionManager(context: Context) {
 
@@ -25,12 +34,47 @@ class SessionManager(context: Context) {
         private const val TAG = "Session"
         private const val ENCRYPTED_PREFS_NAME = "reelit_session_secure"
         private const val FALLBACK_PREFS_NAME = "reelit_session_fallback"
+        private const val MASTER_KEY_ALIAS = "_androidx_security_master_key_"
 
         private const val KEY_COOKIES_JSON = "reddit_cookies_json"
         private const val KEY_USERNAME = "reddit_username"
         private const val KEY_MODHASH = "reddit_modhash"
 
-        private val SESSION_COOKIE_NAMES = setOf("reddit_session", "token_v2", "token")
+        private val jwtJson = Json { ignoreUnknownKeys = true }
+
+        fun isAuthenticatedCookie(name: String, value: String): Boolean {
+            val trimmedName = name.trim()
+            val trimmedValue = value.trim()
+            if (trimmedName.isEmpty() || trimmedValue.isEmpty()) return false
+
+            return when (trimmedName) {
+                "reddit_session" -> true
+                "token_v2", "token" -> isAuthenticatedRedditJwt(trimmedValue)
+                else -> false
+            }
+        }
+
+        private fun isAuthenticatedRedditJwt(token: String): Boolean {
+            return runCatching {
+                val parts = token.split('.')
+                if (parts.size != 3) return false
+                val payloadSegment = parts[1]
+                if (payloadSegment.isBlank()) return false
+
+                val decodedBytes = Base64.decode(
+                    payloadSegment,
+                    Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+                )
+                val payloadString = String(decodedBytes, Charsets.UTF_8)
+                val payload = jwtJson.parseToJsonElement(payloadString) as? JsonObject ?: return false
+
+                val lof = (payload["lof"] as? JsonPrimitive)?.booleanOrNull
+                if (lof == true) return false
+
+                val sub = (payload["sub"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                sub.isNotBlank() && sub.startsWith("t2_") && sub != "t2_0"
+            }.getOrDefault(false)
+        }
     }
 
     private val appContext = context.applicationContext
@@ -71,21 +115,49 @@ class SessionManager(context: Context) {
         sessionInfo = _sessionInfo.asStateFlow()
     }
 
+    private fun openEncryptedPrefs(context: Context): SharedPreferences {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        return EncryptedSharedPreferences.create(
+            context,
+            ENCRYPTED_PREFS_NAME,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
+
     private fun createSecurePrefs(context: Context): SharedPreferences {
         return try {
-            val masterKey = MasterKey.Builder(context)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            EncryptedSharedPreferences.create(
-                context,
-                ENCRYPTED_PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            openEncryptedPrefs(context)
+        } catch (firstErr: Throwable) {
+            DebugLogger.error(
+                TAG,
+                "EncryptedSharedPreferences init failed, clearing corrupted store and retrying once",
+                firstErr
             )
-        } catch (t: Throwable) {
-            DebugLogger.error(TAG, "EncryptedSharedPreferences init failed, using fallback", t)
-            context.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
+            runCatching {
+                context.deleteSharedPreferences(ENCRYPTED_PREFS_NAME)
+            }.onFailure { deleteErr ->
+                DebugLogger.error(TAG, "Failed to delete corrupted encrypted prefs", deleteErr)
+            }
+            runCatching {
+                val keyStore = KeyStore.getInstance("AndroidKeyStore")
+                keyStore.load(null)
+                if (keyStore.containsAlias(MASTER_KEY_ALIAS)) {
+                    keyStore.deleteEntry(MASTER_KEY_ALIAS)
+                }
+            }.onFailure { keyErr ->
+                DebugLogger.error(TAG, "Failed to remove corrupted master key alias", keyErr)
+            }
+
+            try {
+                openEncryptedPrefs(context)
+            } catch (retryErr: Throwable) {
+                DebugLogger.error(TAG, "EncryptedSharedPreferences retry failed, using fallback", retryErr)
+                context.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
+            }
         }
     }
 
@@ -106,7 +178,7 @@ class SessionManager(context: Context) {
     }
 
     private fun hasSessionCookieLocked(): Boolean {
-        return SESSION_COOKIE_NAMES.any { name -> !cookies[name].isNullOrBlank() }
+        return cookies.entries.any { (name, value) -> isAuthenticatedCookie(name, value) }
     }
 
     fun getRedditCookies(): Map<String, String> = synchronized(lock) {
@@ -121,8 +193,8 @@ class SessionManager(context: Context) {
 
         synchronized(lock) {
             for (cookie in newCookies) {
-                val domain = cookie.domain.lowercase(Locale.US)
-                if (!domain.contains("reddit.com")) continue
+                val domain = cookie.domain.lowercase(Locale.US).trimStart('.')
+                if (domain != "reddit.com" && !domain.endsWith(".reddit.com")) continue
 
                 val name = cookie.name.trim()
                 if (name.isEmpty()) continue
@@ -152,31 +224,55 @@ class SessionManager(context: Context) {
         }
     }
 
+    private fun importCookieHeaderLocked(rawCookieHeader: String): Int {
+        val parts = rawCookieHeader.split(';')
+        var imported = 0
+        for (part in parts) {
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) continue
+            val eqIndex = trimmed.indexOf('=')
+            if (eqIndex <= 0) continue
+
+            val name = trimmed.substring(0, eqIndex).trim()
+            val value = trimmed.substring(eqIndex + 1).trim()
+            if (name.isEmpty()) continue
+
+            if (name.equals("over18", ignoreCase = true)) {
+                cookies["over18"] = "1"
+            } else if (value.isNotEmpty()) {
+                cookies[name] = value
+                imported++
+            }
+        }
+        return imported
+    }
+
     fun importFromWebViewCookieString(rawCookieHeader: String) {
         if (rawCookieHeader.isBlank()) return
         synchronized(lock) {
-            val parts = rawCookieHeader.split(';')
-            var imported = 0
-            for (part in parts) {
-                val trimmed = part.trim()
-                if (trimmed.isEmpty()) continue
-                val eqIndex = trimmed.indexOf('=')
-                if (eqIndex <= 0) continue
-
-                val name = trimmed.substring(0, eqIndex).trim()
-                val value = trimmed.substring(eqIndex + 1).trim()
-                if (name.isEmpty()) continue
-
-                if (name.equals("over18", ignoreCase = true)) {
-                    cookies["over18"] = "1"
-                } else if (value.isNotEmpty()) {
-                    cookies[name] = value
-                    imported++
-                }
-            }
+            val imported = importCookieHeaderLocked(rawCookieHeader)
             cookies["over18"] = "1"
             persistCookiesLocked()
             DebugLogger.log(TAG, "Imported $imported WebView cookies (hasSession=${hasSessionCookieLocked()})")
+        }
+    }
+
+    fun replaceFromWebViewCookieHeaders(vararg rawCookieHeaders: String) {
+        if (rawCookieHeaders.none { it.isNotBlank() }) return
+        synchronized(lock) {
+            cookies.clear()
+            cookies["over18"] = "1"
+            var imported = 0
+            for (header in rawCookieHeaders) {
+                if (header.isBlank()) continue
+                imported += importCookieHeaderLocked(header)
+            }
+            cookies["over18"] = "1"
+            persistCookiesLocked()
+            DebugLogger.log(
+                TAG,
+                "Replaced WebView cookies ($imported imported, hasSession=${hasSessionCookieLocked()})"
+            )
         }
     }
 
@@ -200,10 +296,17 @@ class SessionManager(context: Context) {
                 editor.remove(KEY_USERNAME)
             }
 
-            val effectiveModhash = cleanModhash ?: _sessionInfo.value.modhash
-            if (cleanUser != null && !effectiveModhash.isNullOrBlank()) {
+            val sameUser = cleanUser != null &&
+                cleanUser.equals(_sessionInfo.value.username, ignoreCase = true)
+            val effectiveModhash = when {
+                cleanUser == null -> null
+                cleanModhash != null -> cleanModhash
+                sameUser -> _sessionInfo.value.modhash
+                else -> null
+            }
+            if (!effectiveModhash.isNullOrBlank()) {
                 editor.putString(KEY_MODHASH, effectiveModhash)
-            } else if (cleanUser == null) {
+            } else {
                 editor.remove(KEY_MODHASH)
             }
             editor.apply()
@@ -238,6 +341,7 @@ class SessionManager(context: Context) {
     fun markExpired(reason: String) {
         synchronized(lock) {
             DebugLogger.log(TAG, "Session expired: $reason")
+            prefs.edit().remove(KEY_MODHASH).apply()
             _sessionInfo.value = _sessionInfo.value.copy(
                 status = SessionStatus.EXPIRED,
                 modhash = null,
@@ -248,6 +352,7 @@ class SessionManager(context: Context) {
 
     fun markGuest() {
         synchronized(lock) {
+            prefs.edit().remove(KEY_MODHASH).apply()
             _sessionInfo.value = SessionInfo(
                 status = SessionStatus.GUEST,
                 username = null,
@@ -263,6 +368,33 @@ class SessionManager(context: Context) {
                 status = SessionStatus.CHECKING,
                 lastError = null
             )
+        }
+    }
+
+    fun clearWebViewCookies(onComplete: () -> Unit = {}) {
+        val completed = AtomicBoolean(false)
+        val finishOnce = {
+            if (completed.compareAndSet(false, true)) {
+                onComplete()
+            }
+        }
+        val clearAction = Runnable {
+            runCatching {
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.removeAllCookies {
+                    runCatching { cookieManager.flush() }
+                    finishOnce()
+                }
+            }.onFailure { err ->
+                DebugLogger.error(TAG, "Failed to clear WebView cookies", err)
+                finishOnce()
+            }
+        }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            clearAction.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(clearAction)
         }
     }
 
@@ -284,12 +416,8 @@ class SessionManager(context: Context) {
             )
         }
 
-        runCatching {
-            val cookieManager = CookieManager.getInstance()
-            cookieManager.removeAllCookies(null)
-            cookieManager.flush()
-        }.onFailure { err ->
-            DebugLogger.error(TAG, "Failed to clear WebView cookies during signOut", err)
+        clearWebViewCookies {
+            DebugLogger.log(TAG, "Cleared WebView cookies during signOut")
         }
 
         DebugLogger.log(TAG, "Signed out and cleared Reddit session cookies")

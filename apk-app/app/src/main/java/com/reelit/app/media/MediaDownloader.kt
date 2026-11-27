@@ -1,7 +1,9 @@
 package com.reelit.app.media
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -11,6 +13,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.ContextCompat
+import com.reelit.app.auth.SessionManager
 import com.reelit.app.data.DebugLogger
 import com.reelit.app.data.MediaType
 import com.reelit.app.data.ReelItem
@@ -40,13 +44,27 @@ class MediaDownloader(
 ) {
     private val appContext: Context = context.applicationContext
 
+    fun hasStoragePermission(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return true
+        }
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     suspend fun downloadReel(
         item: ReelItem,
         activeGallerySlideIndex: Int = 0,
         onProgress: (String) -> Unit = {}
     ): DownloadResult = withContext(Dispatchers.IO) {
         try {
-            // Gallery post: download the currently active slide (MP4 or image).
+            if (!hasStoragePermission()) {
+                return@withContext DownloadResult(false, STORAGE_PERMISSION_ERROR)
+            }
+
+            // Gallery post: download the currently active slide (MP4 or full-res image).
             if (item.mediaType == MediaType.GALLERY) {
                 val slides = item.gallerySlides
                 if (slides.isEmpty()) {
@@ -56,6 +74,10 @@ class MediaDownloader(
                 val slide = slides[slideIndex]
                 val slideSuffix = if (slides.size > 1) "_${slideIndex + 1}" else ""
                 val baseName = sanitizeFileName(item.title, item.id, slideSuffix)
+                val slideImageUrls = listOfNotNull(slide.downloadUrl, slide.url)
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
 
                 return@withContext if (!slide.mp4Url.isNullOrBlank()) {
                     downloadDirectVideo(
@@ -63,9 +85,9 @@ class MediaDownloader(
                         baseName = baseName,
                         onProgress = onProgress
                     )
-                } else if (slide.url.isNotBlank()) {
+                } else if (slideImageUrls.isNotEmpty()) {
                     downloadImage(
-                        imageUrl = slide.url,
+                        candidateUrls = slideImageUrls,
                         baseName = baseName,
                         onProgress = onProgress
                     )
@@ -74,14 +96,18 @@ class MediaDownloader(
                 }
             }
 
-            // Direct image post.
+            // Direct image post (prefer original full-res URL over 1080px preview).
             if (item.mediaType == MediaType.IMAGE) {
-                val imageUrl = item.imageUrl?.takeIf { it.isNotBlank() }
-                    ?: item.url.takeIf { it.isNotBlank() }
-                    ?: return@withContext DownloadResult(false, "No image URL available")
+                val imageUrls = listOfNotNull(item.originalImageUrl, item.imageUrl, item.url)
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                if (imageUrls.isEmpty()) {
+                    return@withContext DownloadResult(false, "No image URL available")
+                }
                 val baseName = sanitizeFileName(item.title, item.id)
                 return@withContext downloadImage(
-                    imageUrl = imageUrl,
+                    candidateUrls = imageUrls,
                     baseName = baseName,
                     onProgress = onProgress
                 )
@@ -248,29 +274,54 @@ class MediaDownloader(
     }
 
     private suspend fun downloadImage(
-        imageUrl: String,
+        candidateUrls: List<String>,
         baseName: String,
         onProgress: (String) -> Unit
     ): DownloadResult {
-        onProgress("Downloading image...")
-        val request = buildRequest(imageUrl)
+        var lastError: String? = null
 
-        return okHttpClientProvider().newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                return@use DownloadResult(false, "Image download failed (HTTP ${response.code})")
-            }
-            val body = response.body ?: return@use DownloadResult(false, "Empty image response")
-            val (mimeType, extension) = resolveImageType(imageUrl, response.header("Content-Type"))
-            val displayName = "$baseName.$extension"
+        for (imageUrl in candidateUrls) {
+            coroutineContext.ensureActive()
+            onProgress("Downloading image...")
+            try {
+                val request = buildRequest(imageUrl)
+                okHttpClientProvider().newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        lastError = "HTTP ${response.code}"
+                        return@use
+                    }
+                    val body = response.body
+                    if (body == null) {
+                        lastError = "Empty image response"
+                        return@use
+                    }
+                    val contentTypeHeader = response.header("Content-Type")
+                    val contentType = contentTypeHeader.orEmpty().lowercase(Locale.US)
+                    if (contentType.startsWith("text/") || contentType.contains("html") || contentType.contains("xml")) {
+                        lastError = "Unexpected content type: $contentType"
+                        return@use
+                    }
 
-            onProgress("Saving to Pictures/Reelit...")
-            body.byteStream().use { input ->
-                saveImageStream(input, displayName, mimeType)
+                    val (mimeType, extension) = resolveImageType(imageUrl, contentTypeHeader)
+                    val displayName = "$baseName.$extension"
+
+                    onProgress("Saving to Pictures/Reelit...")
+                    body.byteStream().use { input ->
+                        saveImageStream(input, displayName, mimeType)
+                    }
+                    val message = "Saved to Pictures/Reelit/$displayName"
+                    DebugLogger.log(TAG, message)
+                    return DownloadResult(true, message)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastError = e.message ?: e.javaClass.simpleName
+                DebugLogger.error(TAG, "Image download failed for $imageUrl", e)
             }
-            val message = "Saved to Pictures/Reelit/$displayName"
-            DebugLogger.log(TAG, message)
-            DownloadResult(true, message)
         }
+
+        return DownloadResult(false, "Image download failed (${lastError ?: "network error"})")
     }
 
     private suspend fun downloadFirstWorkingAudio(
@@ -354,11 +405,25 @@ class MediaDownloader(
             val sampleBuffer = ByteBuffer.allocate(bufferCapacity)
             val bufferInfo = MediaCodec.BufferInfo()
 
-            val videoSamples = copyExtractorTrack(videoExtractor, muxer, muxVideoTrack, sampleBuffer, bufferInfo)
+            val videoSamples = copyExtractorTrack(
+                extractor = videoExtractor,
+                muxer = muxer,
+                muxTrackIndex = muxVideoTrack,
+                buffer = sampleBuffer,
+                bufferInfo = bufferInfo,
+                enforceMonotonicPts = false
+            )
             if (videoSamples == 0) {
                 throw IllegalStateException("Video track contained zero samples")
             }
-            copyExtractorTrack(audioExtractor, muxer, muxAudioTrack, sampleBuffer, bufferInfo)
+            copyExtractorTrack(
+                extractor = audioExtractor,
+                muxer = muxer,
+                muxTrackIndex = muxAudioTrack,
+                buffer = sampleBuffer,
+                bufferInfo = bufferInfo,
+                enforceMonotonicPts = true
+            )
 
             // Finalize MP4 container inside try so any muxer.stop() failure triggers video-only fallback.
             muxer.stop()
@@ -399,9 +464,11 @@ class MediaDownloader(
         muxer: MediaMuxer,
         muxTrackIndex: Int,
         buffer: ByteBuffer,
-        bufferInfo: MediaCodec.BufferInfo
+        bufferInfo: MediaCodec.BufferInfo,
+        enforceMonotonicPts: Boolean
     ): Int {
         var sampleCount = 0
+        var lastPtsUs = -1L
         while (true) {
             coroutineContext.ensureActive()
             buffer.clear()
@@ -410,9 +477,18 @@ class MediaDownloader(
                 break
             }
             val sampleTimeUs = extractor.sampleTime
+            val pts = sampleTimeUs.coerceAtLeast(0L)
+            val safePts = if (enforceMonotonicPts) {
+                val clamped = if (lastPtsUs >= 0L && pts < lastPtsUs) lastPtsUs else pts
+                lastPtsUs = clamped
+                clamped
+            } else {
+                pts
+            }
+
             bufferInfo.offset = 0
             bufferInfo.size = sampleSize
-            bufferInfo.presentationTimeUs = sampleTimeUs.coerceAtLeast(0L)
+            bufferInfo.presentationTimeUs = safePts
             bufferInfo.flags = mapExtractorFlagsToCodecFlags(extractor.sampleFlags)
 
             muxer.writeSampleData(muxTrackIndex, buffer, bufferInfo)
@@ -516,6 +592,9 @@ class MediaDownloader(
         mimeType: String,
         input: InputStream
     ) {
+        if (!hasStoragePermission()) {
+            throw IOException(STORAGE_PERMISSION_ERROR)
+        }
         val rootDir = Environment.getExternalStoragePublicDirectory(directoryType)
         val targetDir = File(rootDir, APP_SUBDIR)
         if (!targetDir.exists() && !targetDir.mkdirs()) {
@@ -575,7 +654,7 @@ class MediaDownloader(
     private fun buildRequest(url: String): Request {
         val builder = Request.Builder()
             .url(url)
-            .header("User-Agent", DEFAULT_USER_AGENT)
+            .header("User-Agent", SessionManager.MOBILE_CHROME_USER_AGENT)
         if (url.contains("redgifs.com", ignoreCase = true)) {
             builder.header("Referer", "https://www.redgifs.com/")
         }
@@ -627,11 +706,11 @@ class MediaDownloader(
         private const val TAG = "MediaDownloader"
         private const val APP_SUBDIR = "Reelit"
         private const val MIME_VIDEO_MP4 = "video/mp4"
+        private const val STORAGE_PERMISSION_ERROR =
+            "Storage permission is required to save media on Android 8-9"
         private const val MAX_FILENAME_LENGTH = 80
-        private const val MUX_BUFFER_SIZE_BYTES = 1024 * 1024 // 1 MB
+        private const val MUX_BUFFER_SIZE_BYTES = 2 * 1024 * 1024 // 2 MB
         private const val IO_BUFFER_SIZE_BYTES = 32 * 1024
         private val INVALID_FILENAME_CHARS = Regex("[/\\\\?%*:|\"<>\\p{Cntrl}]")
-        private const val DEFAULT_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
 }

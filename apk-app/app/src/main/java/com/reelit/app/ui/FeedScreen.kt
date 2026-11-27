@@ -1,10 +1,13 @@
 package com.reelit.app.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -18,7 +21,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,8 +31,10 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -72,6 +76,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.reelit.app.R
 import com.reelit.app.auth.RedditLoginScreen
+import com.reelit.app.data.ReelItem
 import com.reelit.app.data.SessionStatus
 import com.reelit.app.data.SortOption
 import com.reelit.app.ui.sheets.CommentsSheet
@@ -118,6 +123,19 @@ fun FeedScreen(viewModel: FeedViewModel) {
     var lastInteractionAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var cinemaHidden by remember { mutableStateOf(false) }
     var activeGallerySlideIndex by remember { mutableIntStateOf(0) }
+    var pendingDownloadTarget by remember { mutableStateOf<Pair<ReelItem, Int>?>(null) }
+
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingDownloadTarget
+        pendingDownloadTarget = null
+        if (granted && pending != null) {
+            viewModel.downloadMedia(pending.first, pending.second)
+        } else if (!granted) {
+            viewModel.showToast("Storage permission denied")
+        }
+    }
 
     val anyOverlayOpen = showFeedSortSheet || showSaveSheet || showMoreSheet ||
         showStatusSheet || showLoginWebView || uiState.commentsItem != null
@@ -125,6 +143,14 @@ fun FeedScreen(viewModel: FeedViewModel) {
     fun wakeCinema() {
         cinemaHidden = false
         lastInteractionAt = System.currentTimeMillis()
+    }
+
+    // Ensure FLAG_KEEP_SCREEN_ON and scrubbing never stick true when feed empties or an overlay opens
+    LaunchedEffect(uiState.items.isEmpty(), anyOverlayOpen) {
+        if (uiState.items.isEmpty() || anyOverlayOpen) {
+            isVideoPlaying = false
+            isScrubbing = false
+        }
     }
 
     // Cinema auto-hide timer (3.5s)
@@ -162,6 +188,7 @@ fun FeedScreen(viewModel: FeedViewModel) {
                     isAppResumed = false
                     viewModel.playerPool.pauseAll()
                     isVideoPlaying = false
+                    isScrubbing = false
                 }
                 else -> Unit
             }
@@ -200,6 +227,7 @@ fun FeedScreen(viewModel: FeedViewModel) {
         snapshotFlow { pagerState.currentPage }
             .distinctUntilChanged()
             .collect { page ->
+                isScrubbing = false
                 activeGallerySlideIndex = 0
                 wakeCinema()
                 viewModel.onActivePageChanged(page)
@@ -237,18 +265,21 @@ fun FeedScreen(viewModel: FeedViewModel) {
                     key = { index -> uiState.items.getOrNull(index)?.id ?: index },
                     modifier = Modifier.fillMaxSize()
                 ) { pageIndex ->
-                    val item = uiState.items[pageIndex]
-                    val isActive = pageIndex == pagerState.currentPage && !showLoginWebView && isAppResumed
+                    val item = uiState.items.getOrNull(pageIndex) ?: return@VerticalPager
+                    val isCurrentPage = pageIndex == pagerState.currentPage
+                    val isActive = isCurrentPage && !anyOverlayOpen && isAppResumed
 
                     ReelPage(
                         pageIndex = pageIndex,
                         item = item,
+                        isCurrentPage = isCurrentPage,
                         isActive = isActive,
                         isMuted = isMuted,
                         cinemaHidden = cinemaHidden,
                         feedType = uiState.target.type,
                         isSubredditJoined = item.subredditKey in joinedTargets,
                         playerPool = viewModel.playerPool,
+                        rebindToken = uiState.playerRebindToken,
                         onUserInteraction = { wakeCinema() },
                         onPlayingStateChanged = { playing ->
                             if (pageIndex == pagerState.currentPage) {
@@ -278,6 +309,57 @@ fun FeedScreen(viewModel: FeedViewModel) {
                         }
                     )
                 }
+            } else if (!uiState.isInitialLoading) {
+                // Scrollable empty / error state inside PullToRefreshBox so pull-to-refresh works
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(ReelitColors.OverlayScrim)
+                        .verticalScroll(rememberScrollState())
+                        .padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Text(
+                            text = when {
+                                uiState.needsReauth -> "Reddit Session Required"
+                                !uiState.error.isNullOrBlank() -> "Couldn't Load Feed"
+                                else -> "No Reels Found"
+                            },
+                            color = ReelitColors.ErrorTitle,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = uiState.error ?: "Pull down to refresh or try another feed.",
+                            color = ReelitColors.TextSecondary,
+                            fontSize = 14.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (uiState.needsReauth) {
+                                Button(
+                                    onClick = { showLoginWebView = true },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ReelitColors.Orange)
+                                ) {
+                                    Text("Sign In with Reddit")
+                                }
+                            }
+                            Button(
+                                onClick = { viewModel.refreshFeed() },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (uiState.needsReauth) ReelitColors.GlassButtonBg else ReelitColors.Orange
+                                )
+                            ) {
+                                Text("Retry")
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -299,53 +381,6 @@ fun FeedScreen(viewModel: FeedViewModel) {
                         color = ReelitColors.TextSecondary,
                         fontSize = 14.sp
                     )
-                }
-            }
-        }
-
-        // Error / Re-login overlay when feed is empty
-        if (!uiState.isInitialLoading && uiState.items.isEmpty() && !uiState.error.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(ReelitColors.OverlayScrim)
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Text(
-                        text = if (uiState.needsReauth) "Reddit Session Required" else "Couldn't Load Feed",
-                        color = ReelitColors.ErrorTitle,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = uiState.error ?: "",
-                        color = ReelitColors.TextSecondary,
-                        fontSize = 14.sp,
-                        textAlign = TextAlign.Center
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (uiState.needsReauth) {
-                            Button(
-                                onClick = { showLoginWebView = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = ReelitColors.Orange)
-                            ) {
-                                Text("Sign In with Reddit")
-                            }
-                        }
-                        Button(
-                            onClick = { viewModel.refreshFeed() },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (uiState.needsReauth) ReelitColors.GlassButtonBg else ReelitColors.Orange
-                            )
-                        ) {
-                            Text("Retry")
-                        }
-                    }
                 }
             }
         }
@@ -557,13 +592,19 @@ fun FeedScreen(viewModel: FeedViewModel) {
                 isDownloading = uiState.isDownloading,
                 onDownloadMedia = {
                     showSaveSheet = false
-                    viewModel.downloadMedia(activeItem, activeGallerySlideIndex)
+                    if (viewModel.needsStoragePermission()) {
+                        pendingDownloadTarget = activeItem to activeGallerySlideIndex
+                        storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    } else {
+                        viewModel.downloadMedia(activeItem, activeGallerySlideIndex)
+                    }
                 },
                 onToggleRedditSave = {
                     showSaveSheet = false
                     viewModel.toggleSaveItem(activeItem)
                 },
-                onDismiss = { showSaveSheet = false }
+                onDismiss = { showSaveSheet = false },
+                activeGallerySlideIndex = activeGallerySlideIndex
             )
         }
 

@@ -20,9 +20,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -258,7 +255,7 @@ fun StatusSettingsSheet(
                             )
                         }
 
-                        if (sessionInfo.isAuthenticated) {
+                        if (sessionInfo.isAuthenticated || sessionInfo.status == SessionStatus.EXPIRED) {
                             OutlinedButton(
                                 onClick = onSignOut,
                                 shape = RoundedCornerShape(12.dp),
@@ -276,9 +273,15 @@ fun StatusSettingsSheet(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Sign Out",
+                                    text = if (sessionInfo.status == SessionStatus.EXPIRED) {
+                                        "Clear Session"
+                                    } else {
+                                        "Sign Out"
+                                    },
                                     fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -444,11 +447,11 @@ fun StatusSettingsSheet(
                         enter = fadeIn() + expandVertically(),
                         exit = fadeOut() + shrinkVertically()
                     ) {
-                        val logListState = rememberLazyListState()
+                        val logScrollState = rememberScrollState()
 
-                        LaunchedEffect(debugLogs.size, logsExpanded) {
-                            if (logsExpanded && debugLogs.isNotEmpty()) {
-                                logListState.scrollToItem(debugLogs.lastIndex)
+                        LaunchedEffect(debugLogs.size, logsExpanded, logScrollState.maxValue) {
+                            if (logsExpanded && debugLogs.isNotEmpty() && logScrollState.maxValue != Int.MAX_VALUE) {
+                                logScrollState.scrollTo(logScrollState.maxValue)
                             }
                         }
 
@@ -470,11 +473,13 @@ fun StatusSettingsSheet(
                                     modifier = Modifier.align(Alignment.Center)
                                 )
                             } else {
-                                LazyColumn(
-                                    state = logListState,
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .verticalScroll(logScrollState),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    items(debugLogs) { line ->
+                                    debugLogs.forEach { line ->
                                         val isErr = line.contains(" ERR ")
                                         Text(
                                             text = line,

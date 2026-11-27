@@ -17,6 +17,7 @@ import com.reelit.app.data.SortOption
 import com.reelit.app.data.SourceType
 import com.reelit.app.data.SubredditResult
 import com.reelit.app.data.TimeFilter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -38,6 +40,7 @@ data class FeedUiState(
     val items: List<ReelItem> = emptyList(),
     val currentIndex: Int = 0,
     val restoreScrollToken: Long = 0L,
+    val playerRebindToken: Long = 0L,
     val after: String? = null,
     val hasMore: Boolean = true,
     val isInitialLoading: Boolean = true,
@@ -59,6 +62,10 @@ data class FeedUiState(
 )
 
 class FeedViewModel(application: Application) : AndroidViewModel(application) {
+
+    companion object {
+        private const val MAX_EMPTY_LOAD_MORE_RETRIES = 4
+    }
 
     private val app = application as ReelitApp
     val sessionManager = app.sessionManager
@@ -82,7 +89,9 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
 
     private val feedGen = AtomicLong(0L)
     private val feedStack = ArrayDeque<FeedSnapshot>()
-    private val resolvingIds = ConcurrentHashMap.newKeySet<String>()
+    private val resolvingIds = ConcurrentHashMap<String, Long>()
+    private val resolveTokenGen = AtomicLong(0L)
+    private val resolveJobs = mutableListOf<Job>()
     private var searchJob: Job? = null
     private var toastJob: Job? = null
     private var commentsJob: Job? = null
@@ -107,6 +116,23 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun bootstrap() {
         viewModelScope.launch {
+            localStore.awaitLoaded()
+            val savedDoh = localStore.dohEnabled.value
+            if (networkModule.isDohEnabled() != savedDoh) {
+                networkModule.setDohEnabled(savedDoh)
+            }
+
+            if (!sessionManager.hasSessionCookie()) {
+                sessionManager.markGuest()
+                loadInitialFeed(
+                    target = FeedTarget.POPULAR,
+                    sort = FeedTarget.POPULAR.defaultSort,
+                    timeFilter = TimeFilter.DAY,
+                    clearStack = true
+                )
+                return@launch
+            }
+
             val session = repository.verifySession()
             val startTarget = if (session.isAuthenticated) FeedTarget.HOME else FeedTarget.POPULAR
             loadInitialFeed(
@@ -126,7 +152,12 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onWebViewLoginSuccess() {
         viewModelScope.launch {
-            val session = repository.verifySession()
+            val currentSession = sessionInfo.value
+            val session = if (currentSession.isAuthenticated) {
+                currentSession
+            } else {
+                repository.verifySession()
+            }
             if (session.isAuthenticated) {
                 showToast("Signed in as u/${session.username}")
                 loadInitialFeed(
@@ -158,6 +189,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun signOut() {
+        playerPool.pauseAll()
         viewModelScope.launch {
             sessionManager.signOut()
             localStore.clearJoinedTargets()
@@ -220,8 +252,10 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
 
     fun popCreatorBackStack(): Boolean {
         if (feedStack.isEmpty()) return false
+        playerPool.pauseAll()
         val snapshot = feedStack.removeLast()
         feedGen.incrementAndGet()
+        cancelPendingResolutions()
         _uiState.update {
             it.copy(
                 target = snapshot.target,
@@ -274,11 +308,15 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         clearStack: Boolean,
         isPullToRefresh: Boolean = false
     ) {
+        if (!isPullToRefresh) {
+            playerPool.pauseAll()
+        }
         if (clearStack) {
             feedStack.clear()
         }
         val effectiveSort = target.coerceSort(sort)
         val gen = feedGen.incrementAndGet()
+        cancelPendingResolutions()
 
         _uiState.update {
             it.copy(
@@ -300,11 +338,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
 
         if (target.type != FeedType.HOME && sessionInfo.value.isAuthenticated) {
             viewModelScope.launch {
-                val subscribed = repository.checkTargetSubscribed(target)
-                val key = target.targetKey
-                if (subscribed != null && key != null) {
-                    localStore.setTargetJoined(key, subscribed)
-                }
+                repository.checkTargetSubscribed(target)
             }
         }
 
@@ -320,10 +354,14 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (feedGen.get() != gen) return@launch
 
-                val filtered = applyHomeSeenFilter(target, page.items)
-                if (target.type == FeedType.HOME && page.items.isNotEmpty() && filtered.usedFallback) {
+                val uniqueItems = page.items.distinctBy { it.id }
+                val filtered = applyHomeSeenFilter(target, uniqueItems)
+                if (target.type == FeedType.HOME && uniqueItems.isNotEmpty() && filtered.usedFallback) {
                     showToast("Caught up on recent reels! Showing latest.")
                 }
+
+                val needsEmptyInitialTopUp =
+                    filtered.items.isEmpty() && page.hasMore && !page.after.isNullOrBlank()
 
                 _uiState.update {
                     it.copy(
@@ -332,9 +370,13 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                         restoreScrollToken = System.nanoTime(),
                         after = page.after,
                         hasMore = page.hasMore,
-                        isInitialLoading = false,
+                        isInitialLoading = needsEmptyInitialTopUp,
                         isRefreshing = false,
-                        error = if (filtered.items.isEmpty()) "No playable reels found in ${target.displayTitle}" else null
+                        error = if (filtered.items.isEmpty() && !needsEmptyInitialTopUp) {
+                            "No playable reels found in ${target.displayTitle}"
+                        } else {
+                            null
+                        }
                     )
                 }
 
@@ -342,12 +384,18 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                     onActivePageChanged(0)
                 }
 
-                if (filtered.items.size < 5 && page.hasMore && !page.after.isNullOrBlank()) {
+                if (needsEmptyInitialTopUp) {
+                    if (feedGen.get() == gen) {
+                        loadMore(consecutiveEmptyPages = 0, isAutoTopUp = true)
+                    }
+                } else if (filtered.items.size < 5 && page.hasMore && !page.after.isNullOrBlank()) {
                     delay(200L)
                     if (feedGen.get() == gen) {
-                        loadMore()
+                        loadMore(consecutiveEmptyPages = 0, isAutoTopUp = true)
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (authEx: RedditAuthException) {
                 if (feedGen.get() != gen) return@launch
                 _uiState.update {
@@ -372,9 +420,10 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadMore() {
+    fun loadMore(consecutiveEmptyPages: Int = 0, isAutoTopUp: Boolean = false) {
         val state = _uiState.value
-        if (state.isLoadingMore || state.isInitialLoading || !state.hasMore || state.after.isNullOrBlank()) return
+        val blockedByInitialLoading = state.isInitialLoading && !(isAutoTopUp && state.items.isEmpty())
+        if (state.isLoadingMore || blockedByInitialLoading || !state.hasMore || state.after.isNullOrBlank()) return
         val gen = feedGen.get()
 
         _uiState.update { it.copy(isLoadingMore = true) }
@@ -391,41 +440,79 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (feedGen.get() != gen) return@launch
 
-                val existingIds = _uiState.value.items.mapTo(HashSet()) { it.id }
-                val dedupedIncoming = page.items.filter { it.id !in existingIds }
+                val currentItems = _uiState.value.items
+                val wasEmpty = currentItems.isEmpty()
+                val existingIds = currentItems.mapTo(HashSet()) { it.id }
+                val dedupedIncoming = page.items.distinctBy { it.id }.filter { it.id !in existingIds }
                 val filtered = applyHomeSeenFilter(state.target, dedupedIncoming, allowEmpty = true)
 
-                val newItems = _uiState.value.items + filtered.items
+                val newItems = currentItems + filtered.items
+                val willRetryEmptyPage = filtered.items.isEmpty() &&
+                    page.hasMore &&
+                    !page.after.isNullOrBlank() &&
+                    consecutiveEmptyPages < MAX_EMPTY_LOAD_MORE_RETRIES
+                val exhaustedWithEmptyFeed = newItems.isEmpty() && !willRetryEmptyPage
+
                 _uiState.update {
                     it.copy(
                         items = newItems,
+                        currentIndex = if (wasEmpty && newItems.isNotEmpty()) 0 else it.currentIndex,
+                        restoreScrollToken = if (wasEmpty && newItems.isNotEmpty()) System.nanoTime() else it.restoreScrollToken,
                         after = page.after,
                         hasMore = page.hasMore,
-                        isLoadingMore = false
+                        isLoadingMore = false,
+                        isInitialLoading = if (willRetryEmptyPage && newItems.isEmpty()) it.isInitialLoading else false,
+                        error = when {
+                            newItems.isNotEmpty() -> null
+                            exhaustedWithEmptyFeed -> "No playable reels found in ${state.target.displayTitle}"
+                            else -> it.error
+                        }
                     )
                 }
 
-                if (filtered.items.isEmpty() && page.hasMore && !page.after.isNullOrBlank()) {
+                if (willRetryEmptyPage) {
                     delay(200L)
                     if (feedGen.get() == gen) {
-                        loadMore()
+                        loadMore(consecutiveEmptyPages + 1, isAutoTopUp = isAutoTopUp)
                     }
-                } else {
+                } else if (filtered.items.isEmpty() && page.hasMore && !page.after.isNullOrBlank()) {
+                    DebugLogger.log("Feed", "Stopped loadMore after $MAX_EMPTY_LOAD_MORE_RETRIES consecutive empty pages")
+                } else if (wasEmpty && newItems.isNotEmpty()) {
+                    onActivePageChanged(0)
+                } else if (newItems.isNotEmpty()) {
                     resolveWindowAround(_uiState.value.currentIndex)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (authEx: RedditAuthException) {
                 if (feedGen.get() != gen) return@launch
                 _uiState.update {
                     it.copy(
+                        isInitialLoading = false,
                         isLoadingMore = false,
-                        needsReauth = true
+                        needsReauth = true,
+                        error = if (it.items.isEmpty()) {
+                            authEx.message ?: "Reddit session expired. Please sign in again."
+                        } else {
+                            it.error
+                        }
                     )
                 }
                 showToast("Session expired — tap logo to sign in")
             } catch (e: Exception) {
                 if (feedGen.get() != gen) return@launch
                 DebugLogger.error("Feed", "LoadMore failed", e)
-                _uiState.update { it.copy(isLoadingMore = false) }
+                _uiState.update {
+                    it.copy(
+                        isInitialLoading = false,
+                        isLoadingMore = false,
+                        error = if (it.items.isEmpty()) {
+                            e.message ?: "Failed to load feed"
+                        } else {
+                            it.error
+                        }
+                    )
+                }
             }
         }
     }
@@ -473,9 +560,16 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun cancelPendingResolutions() {
+        resolveJobs.forEach { it.cancel() }
+        resolveJobs.clear()
+        resolvingIds.clear()
+    }
+
     private fun resolveWindowAround(centerIndex: Int) {
         val items = _uiState.value.items
         if (items.isEmpty()) return
+        val gen = feedGen.get()
         val windowIndices = listOf(centerIndex, centerIndex + 1, centerIndex + 2)
             .filter { it in items.indices }
         val targets = windowIndices
@@ -484,49 +578,67 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
 
         if (targets.isEmpty()) return
 
-        viewModelScope.launch {
+        resolveJobs.removeAll { !it.isActive }
+        val batchJob = viewModelScope.launch {
             coroutineScope {
                 targets.forEach { item ->
                     val redgifsId = item.redgifsId ?: return@forEach
-                    if (!resolvingIds.add(item.id)) return@forEach
-
-                    // Mark needsResolution = false immediately so swiping away and back doesn't duplicate
-                    updateItemById(item.id) { it.copy(needsResolution = false) }
-
-                    val resolveDeferred: Deferred<com.reelit.app.data.RedgifsResolution> = async {
-                        redgifsResolver.resolve(
-                            redgifsId = redgifsId,
-                            hasCachedVideo = !item.cachedVideoUrl.isNullOrBlank()
-                        )
-                    }
+                    val token = resolveTokenGen.incrementAndGet()
+                    if (resolvingIds.putIfAbsent(item.id, token) != null) return@forEach
 
                     launch {
-                        val timedResult = withTimeoutOrNull(6_000L) {
-                            runCatching { resolveDeferred.await() }.getOrNull()
-                        }
+                        try {
+                            val resolveDeferred: Deferred<com.reelit.app.data.RedgifsResolution> = async {
+                                redgifsResolver.resolve(
+                                    redgifsId = redgifsId,
+                                    hasCachedVideo = !item.cachedVideoUrl.isNullOrBlank()
+                                )
+                            }
 
-                        if (timedResult != null && !timedResult.videoUrl.isNullOrBlank()) {
-                            applyRedgifsDirect(item.id, timedResult)
-                        } else if (timedResult == null) {
-                            // Timed out: fall back to Reddit preview cache or iframe immediately,
-                            // while observing the in-flight resolve for a seamless late upgrade!
-                            applyRedgifsFallback(item)
-                            val lateResult = runCatching { resolveDeferred.await() }.getOrNull()
-                            if (lateResult != null && !lateResult.videoUrl.isNullOrBlank()) {
-                                val latest = _uiState.value.items.firstOrNull { it.id == item.id }
-                                if (latest != null && latest.sourceType != SourceType.REDGIFS_DIRECT) {
-                                    DebugLogger.log("Redgifs", "Late upgrade succeeded for ${item.id} (${lateResult.strategy})")
-                                    applyRedgifsDirect(item.id, lateResult)
+                            val timedResult = withTimeoutOrNull(6_000L) {
+                                try {
+                                    resolveDeferred.await()
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Exception) {
+                                    null
                                 }
                             }
-                        } else {
-                            // Finished within timeout but returned no direct videoUrl
-                            applyRedgifsFallback(item, timedResult.embedUrl)
+                            if (feedGen.get() != gen) return@launch
+
+                            if (timedResult != null && !timedResult.videoUrl.isNullOrBlank()) {
+                                applyRedgifsDirect(item.id, timedResult)
+                            } else if (timedResult == null) {
+                                // Timed out: fall back to Reddit preview cache or iframe immediately,
+                                // while observing the in-flight resolve for a seamless late upgrade!
+                                applyRedgifsFallback(item)
+                                val lateResult = try {
+                                    resolveDeferred.await()
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (feedGen.get() != gen) return@launch
+                                if (lateResult != null && !lateResult.videoUrl.isNullOrBlank()) {
+                                    val latest = _uiState.value.items.firstOrNull { it.id == item.id }
+                                    if (latest != null && latest.sourceType != SourceType.REDGIFS_DIRECT) {
+                                        DebugLogger.log("Redgifs", "Late upgrade succeeded for ${item.id} (${lateResult.strategy})")
+                                        applyRedgifsDirect(item.id, lateResult)
+                                    }
+                                }
+                            } else {
+                                // Finished within timeout but returned no direct videoUrl
+                                applyRedgifsFallback(item, timedResult.embedUrl)
+                            }
+                        } finally {
+                            resolvingIds.remove(item.id, token)
                         }
                     }
                 }
             }
         }
+        resolveJobs.add(batchJob)
     }
 
     private fun applyRedgifsDirect(itemId: String, resolved: com.reelit.app.data.RedgifsResolution) {
@@ -622,7 +734,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
         val clean = subreddit.trim().replace(Regex("^/?r/", RegexOption.IGNORE_CASE), "")
         if (clean.isBlank()) return
-        val key = "sub:${clean.lowercase()}"
+        val key = "sub:${clean.lowercase(Locale.US)}"
         val targetJoined = !localStore.isTargetJoined(key)
 
         viewModelScope.launch {
@@ -663,6 +775,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun needsStoragePermission(): Boolean = !mediaDownloader.hasStoragePermission()
+
     fun downloadMedia(item: ReelItem, activeGallerySlideIndex: Int = 0) {
         if (_uiState.value.isDownloading) return
         _uiState.update { it.copy(isDownloading = true) }
@@ -682,7 +796,12 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
     fun onSearchQueryChange(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
         searchJob?.cancel()
-        val trimmed = query.trim().replace(Regex("^/?r/", RegexOption.IGNORE_CASE), "")
+        val rawTrimmed = query.trim()
+        if (rawTrimmed.startsWith("u/", ignoreCase = true) || rawTrimmed.startsWith("/u/", ignoreCase = true)) {
+            _uiState.update { it.copy(searchResults = emptyList(), isSearching = false) }
+            return
+        }
+        val trimmed = rawTrimmed.replace(Regex("^/?r/", RegexOption.IGNORE_CASE), "")
         if (trimmed.length < 2) {
             _uiState.update { it.copy(searchResults = emptyList(), isSearching = false) }
             return
@@ -731,6 +850,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                         commentsError = null
                     )
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 DebugLogger.error("Comments", "Failed to fetch comments", e)
                 _uiState.update {
@@ -757,6 +878,28 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             localStore.setDohEnabled(enabled)
             networkModule.setDohEnabled(enabled)
+            cancelPendingResolutions()
+            _uiState.update { state ->
+                val updatedItems = state.items.map { item ->
+                    if (item.mediaType == MediaType.REDGIFS &&
+                        item.sourceType != SourceType.REDGIFS_DIRECT &&
+                        !item.redgifsId.isNullOrBlank()
+                    ) {
+                        item.copy(
+                            needsResolution = true,
+                            sourceType = SourceType.REDGIFS_PENDING,
+                            isIspFallback = false
+                        )
+                    } else {
+                        item
+                    }
+                }
+                state.copy(
+                    items = updatedItems,
+                    playerRebindToken = System.nanoTime()
+                )
+            }
+            resolveWindowAround(_uiState.value.currentIndex)
             showToast(if (enabled) "DNS-over-HTTPS enabled (1.1.1.1)" else "DNS-over-HTTPS disabled")
         }
     }
@@ -769,13 +912,24 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshCacheSize() {
-        _uiState.update { it.copy(cacheSizeBytes = playerPool.getCacheSizeBytes()) }
+        viewModelScope.launch {
+            val bytes = playerPool.getCacheSizeBytesAsync()
+            _uiState.update { it.copy(cacheSizeBytes = bytes) }
+        }
     }
 
     fun clearVideoCache() {
-        playerPool.clearCache()
-        _uiState.update { it.copy(cacheSizeBytes = playerPool.getCacheSizeBytes()) }
-        showToast("Video cache cleared")
+        viewModelScope.launch {
+            playerPool.clearCache()
+            val bytes = playerPool.getCacheSizeBytesAsync()
+            _uiState.update {
+                it.copy(
+                    cacheSizeBytes = bytes,
+                    playerRebindToken = System.nanoTime()
+                )
+            }
+            showToast("Video cache cleared")
+        }
     }
 
     fun clearDebugLogs() {

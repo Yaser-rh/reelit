@@ -61,7 +61,15 @@ class ReelitApp : Application(), SingletonImageLoader.Factory {
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         return ImageLoader.Builder(context)
             .components {
-                add(OkHttpNetworkFetcherFactory(callFactory = { networkModule.getMediaClient() }))
+                add(
+                    OkHttpNetworkFetcherFactory(
+                        callFactory = {
+                            okhttp3.Call.Factory { request ->
+                                networkModule.getMediaClient().newCall(request)
+                            }
+                        }
+                    )
+                )
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     add(AnimatedImageDecoder.Factory())
                 } else {

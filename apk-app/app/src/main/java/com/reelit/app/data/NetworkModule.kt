@@ -57,6 +57,7 @@ class NetworkModule(
         private const val TAG = "Network"
         private const val TIMEOUT_SECONDS = 15L
         private const val CLOUDFLARE_DOH_URL = "https://1.1.1.1/dns-query"
+        private const val REDGIFS_REFERER = "https://www.redgifs.com/"
         private val STRIP_REFERER_HOSTS = listOf("v.redd.it", "i.redd.it", "preview.redd.it")
     }
 
@@ -86,10 +87,13 @@ class NetworkModule(
 
     private val mediaHeaderInterceptor = Interceptor { chain ->
         val original = chain.request()
+        val host = original.url.host
         val builder = original.newBuilder()
             .header("User-Agent", SessionManager.MOBILE_CHROME_USER_AGENT)
-        if (shouldStripReferer(original.url.host)) {
+        if (shouldStripReferer(host)) {
             builder.removeHeader("Referer")
+        } else if (isRedgifsHost(host) && original.header("Referer").isNullOrBlank()) {
+            builder.header("Referer", REDGIFS_REFERER)
         }
         chain.proceed(builder.build())
     }
@@ -178,5 +182,10 @@ class NetworkModule(
         return STRIP_REFERER_HOSTS.any { target ->
             lower == target || lower.endsWith(".$target")
         }
+    }
+
+    private fun isRedgifsHost(host: String): Boolean {
+        val lower = host.lowercase(Locale.US)
+        return lower == "redgifs.com" || lower.endsWith(".redgifs.com")
     }
 }

@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.reelit.app.data.MediaType
 import com.reelit.app.data.ReelItem
+import com.reelit.app.data.SourceType
 import com.reelit.app.ui.theme.ReelitColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -47,16 +48,34 @@ fun SaveSheet(
     isDownloading: Boolean,
     onDownloadMedia: () -> Unit,
     onToggleRedditSave: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    activeGallerySlideIndex: Int = 0
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val canDownload = item.mediaType != MediaType.TEXT && !isDownloading
+    val isRedgifsPending = item.mediaType == MediaType.REDGIFS &&
+        item.sourceType == SourceType.REDGIFS_PENDING
+    val isEmbedOnly = item.sourceType == SourceType.REDGIFS_IFRAME &&
+        item.preferredDownloadUrl.isNullOrBlank()
+    val canDownload = item.mediaType != MediaType.TEXT &&
+        !isDownloading &&
+        !isRedgifsPending &&
+        !isEmbedOnly
 
-    val downloadSubtitle = when (item.mediaType) {
-        MediaType.VIDEO, MediaType.REDGIFS -> "Saves HD video with audio to Movies/Reelit"
-        MediaType.GALLERY -> "Saves gallery media to Pictures/Reelit"
-        MediaType.IMAGE -> "Saves image to Pictures/Reelit"
-        MediaType.TEXT -> "No downloadable media in text posts"
+    val downloadSubtitle = when {
+        isRedgifsPending -> "Resolving video stream..."
+        isEmbedOnly -> "Embed-only Redgifs video cannot be downloaded"
+        item.mediaType == MediaType.VIDEO || item.mediaType == MediaType.REDGIFS ->
+            "Saves HD video with audio to Movies/Reelit"
+        item.mediaType == MediaType.GALLERY -> {
+            val slide = item.gallerySlides.getOrNull(activeGallerySlideIndex)
+            if (!slide?.mp4Url.isNullOrBlank()) {
+                "Saves gallery video to Movies/Reelit"
+            } else {
+                "Saves full-res image to Pictures/Reelit"
+            }
+        }
+        item.mediaType == MediaType.IMAGE -> "Saves image to Pictures/Reelit"
+        else -> "No downloadable media in text posts"
     }
 
     ModalBottomSheet(
@@ -124,10 +143,10 @@ fun SaveSheet(
                         Icon(
                             imageVector = Icons.Rounded.Download,
                             contentDescription = null,
-                            tint = if (item.mediaType == MediaType.TEXT) {
-                                ReelitColors.TextMuted
-                            } else {
+                            tint = if (canDownload) {
                                 ReelitColors.DownloadBlue
+                            } else {
+                                ReelitColors.TextMuted
                             },
                             modifier = Modifier.size(22.dp)
                         )

@@ -118,7 +118,8 @@ data class GallerySlide(
     val caption: String? = null,
     val width: Int = 0,
     val height: Int = 0,
-    val isGif: Boolean = false
+    val isGif: Boolean = false,
+    val downloadUrl: String? = null
 ) {
     val safePosterUrl: String?
         get() {
@@ -166,7 +167,8 @@ data class ReelItem(
     val selfText: String = "",
     val width: Int = 0,
     val height: Int = 0,
-    val duration: Int = 0
+    val duration: Int = 0,
+    val originalImageUrl: String? = null
 ) {
     val isVideoLike: Boolean
         get() = mediaType == MediaType.VIDEO || mediaType == MediaType.REDGIFS
@@ -181,7 +183,12 @@ data class ReelItem(
         get() = "user:${author.lowercase(Locale.US)}"
 
     val preferredDownloadUrl: String?
-        get() = hdUrl ?: videoUrl ?: imageUrl ?: gallerySlides.firstOrNull()?.let { it.mp4Url ?: it.url } ?: cachedVideoUrl
+        get() = hdUrl
+            ?: videoUrl
+            ?: originalImageUrl
+            ?: imageUrl
+            ?: gallerySlides.firstOrNull()?.let { it.mp4Url ?: it.downloadUrl ?: it.url }
+            ?: cachedVideoUrl
 
     fun diagnosticBadge(isMuted: Boolean, activeGallerySlideIndex: Int = 0): String {
         return when (mediaType) {

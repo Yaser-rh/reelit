@@ -114,20 +114,14 @@ fun MoreActionsSheet(
                         icon = Icons.Rounded.Refresh,
                         label = "Refresh Feed",
                         badgeText = null,
-                        onClick = {
-                            onRefreshFeed()
-                            onDismiss()
-                        }
+                        onClick = onRefreshFeed
                     )
                     HorizontalDivider(color = ReelitColors.GlassBorder, thickness = 0.5.dp)
                     MoreActionRow(
                         icon = Icons.AutoMirrored.Rounded.OpenInNew,
                         label = "Open on Reddit",
                         badgeText = null,
-                        onClick = {
-                            onOpenOnReddit()
-                            onDismiss()
-                        }
+                        onClick = onOpenOnReddit
                     )
                     HorizontalDivider(color = ReelitColors.GlassBorder, thickness = 0.5.dp)
                     MoreActionRow(

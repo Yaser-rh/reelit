@@ -50,9 +50,14 @@ class RedditRepository(
         isLenient = true
     }
 
-    suspend fun fetchJson(url: String): JsonElement = withContext(Dispatchers.IO) {
+    suspend fun fetchJson(
+        url: String,
+        isAuthEndpoint: Boolean = false,
+        bustCache: Boolean = false,
+        markExpiredOnAuthError: Boolean = true
+    ): JsonElement = withContext(Dispatchers.IO) {
         val normalizedPrimary = normalizeUrl(url)
-        val primaryUrl = appendQueryParams(normalizedPrimary)
+        val primaryUrl = appendQueryParams(normalizedPrimary, bustCache = bustCache)
 
         var response: Response? = null
         var lastError: Throwable? = null
@@ -70,7 +75,7 @@ class RedditRepository(
         if (shouldFallback) {
             val swapped = swapRedditHost(normalizedPrimary)
             if (swapped != null) {
-                val fallbackUrl = appendQueryParams(swapped)
+                val fallbackUrl = appendQueryParams(swapped, bustCache = bustCache)
                 try {
                     DebugLogger.log(TAG, "Falling back to $swapped")
                     val fallbackRes = executeGet(fallbackUrl)
@@ -97,14 +102,56 @@ class RedditRepository(
 
         finalResponse.use { res ->
             val code = res.code
-            if (code == 401 || code == 403) {
-                if (sessionManager.sessionInfo.value.isAuthenticated || sessionManager.hasSessionCookie()) {
-                    sessionManager.markExpired("Reddit returned HTTP $code. Please sign in again.")
+            if (code == 401) {
+                if (markExpiredOnAuthError && (sessionManager.sessionInfo.value.isAuthenticated || sessionManager.hasSessionCookie())) {
+                    sessionManager.markExpired("Reddit returned HTTP 401. Please sign in again.")
                 }
                 throw RedditAuthException(
-                    "Reddit returned HTTP $code. Sign in to continue.",
-                    code
+                    "Reddit returned HTTP 401. Sign in to continue.",
+                    401
                 )
+            }
+
+            if (code == 403) {
+                val errorBody = res.body?.string().orEmpty()
+                val errObj = runCatching { json.parseToJsonElement(errorBody).asObjectOrNull() }.getOrNull()
+                val reason = errObj?.str("reason").orEmpty()
+                val message = errObj?.str("message").orEmpty()
+                val reasonLower = reason.lowercase(Locale.US)
+                val messageLower = message.lowercase(Locale.US)
+
+                val isCommunityRestriction = reasonLower in setOf(
+                    "private", "quarantined", "banned", "gated", "gold_only", "employees_only"
+                ) || messageLower.contains("private") ||
+                    messageLower.contains("quarantined") ||
+                    messageLower.contains("banned") ||
+                    messageLower.contains("restricted")
+
+                val isExplicitAuthFailure = isAuthEndpoint ||
+                    reasonLower == "user_required" ||
+                    messageLower.contains("unauthorized") ||
+                    messageLower.contains("session") ||
+                    messageLower.contains("login")
+
+                if (isExplicitAuthFailure && !isCommunityRestriction) {
+                    if (markExpiredOnAuthError && (sessionManager.sessionInfo.value.isAuthenticated || sessionManager.hasSessionCookie())) {
+                        sessionManager.markExpired("Reddit returned HTTP 403. Please sign in again.")
+                    }
+                    throw RedditAuthException(
+                        "Reddit returned HTTP 403. Sign in to continue.",
+                        403
+                    )
+                }
+
+                val detail = when {
+                    reason.isNotBlank() && message.isNotBlank() -> "$message ($reason)"
+                    reason.isNotBlank() -> "Access denied ($reason)"
+                    message.isNotBlank() -> message
+                    looksLikeHtml(res, errorBody) -> "Reddit blocked this request (HTTP 403)."
+                    else -> "Access denied to this community or resource (HTTP 403)."
+                }
+                DebugLogger.log(TAG, "HTTP 403 on $normalizedPrimary (non-auth): $detail")
+                throw IOException(detail)
             }
 
             if (code == 429) {
@@ -118,6 +165,26 @@ class RedditRepository(
             val body = res.body?.string().orEmpty()
             if (body.isBlank()) {
                 throw IOException("Empty response from Reddit ($normalizedPrimary)")
+            }
+
+            if (looksLikeHtml(res, body)) {
+                val redirectedToLogin = isLoginRedirect(res, body)
+                DebugLogger.log(
+                    TAG,
+                    "HTML response instead of JSON for $normalizedPrimary (finalUrl=${res.request.url}, loginRedirect=$redirectedToLogin)"
+                )
+                if (redirectedToLogin && isAuthEndpoint) {
+                    if (markExpiredOnAuthError && (sessionManager.sessionInfo.value.isAuthenticated || sessionManager.hasSessionCookie())) {
+                        sessionManager.markExpired("Reddit redirected to login. Please sign in again.")
+                    }
+                    throw RedditAuthException("Reddit redirected to login. Sign in to continue.", 401)
+                }
+                val htmlErrMsg = if (redirectedToLogin) {
+                    "Reddit requires sign-in to view this page."
+                } else {
+                    "Reddit returned an HTML block or challenge page instead of JSON."
+                }
+                throw IOException(htmlErrMsg)
             }
 
             val parsed = try {
@@ -155,16 +222,36 @@ class RedditRepository(
         sessionManager.markChecking()
 
         try {
-            val element = fetchJson("https://www.reddit.com/api/me.json")
+            val element = fetchJson("https://www.reddit.com/api/me.json", isAuthEndpoint = true)
             val data = element.asObjectOrNull()?.obj("data")
             val username = data?.str("name")?.takeIf { it.isNotBlank() }
-            val modhash = data?.str("modhash")?.takeIf { it.isNotBlank() }
+            var modhash = data?.str("modhash")?.takeIf { it.isNotBlank() }
+
+            if (username != null && modhash == null) {
+                modhash = runCatching {
+                    fetchJson(
+                        "https://old.reddit.com/api/me.json",
+                        isAuthEndpoint = false,
+                        markExpiredOnAuthError = false
+                    )
+                        .asObjectOrNull()
+                        ?.obj("data")
+                        ?.str("modhash")
+                        ?.takeIf { it.isNotBlank() }
+                }.getOrElse { err ->
+                    if (err is CancellationException) throw err
+                    DebugLogger.error(TAG, "old.reddit.com/api/me.json modhash lookup failed", err)
+                    null
+                }
+            }
 
             if (username != null) {
                 sessionManager.updateIdentity(username, modhash)
                 DebugLogger.log(TAG, "Verified Reddit session as u/$username")
-            } else {
+            } else if (sessionManager.hasSessionCookie()) {
                 sessionManager.markExpired("Reddit session expired. Please sign in again.")
+            } else {
+                sessionManager.markGuest()
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -174,8 +261,10 @@ class RedditRepository(
             DebugLogger.error(TAG, "verifySession failed", t)
             if (!previousInfo.username.isNullOrBlank()) {
                 sessionManager.updateIdentity(previousInfo.username, previousInfo.modhash)
-            } else {
+            } else if (sessionManager.hasSessionCookie()) {
                 sessionManager.markExpired("Unable to verify session: ${t.message ?: "network error"}")
+            } else {
+                sessionManager.markGuest()
             }
         }
 
@@ -198,19 +287,20 @@ class RedditRepository(
             limit = limit
         )
 
-        val element = fetchJson(url)
+        val element = fetchJson(url, bustCache = true)
         val data = element.asObjectOrNull()?.obj("data")
         val children = data?.arr("children").orEmpty()
         val nextAfter = data?.strOrNull("after")?.takeIf { !it.equals("null", ignoreCase = true) }
 
         val items = ArrayList<ReelItem>(children.size)
-        val discoveredHomeSubs = if (target.type == FeedType.HOME) HashSet<String>() else null
+        val isAuthenticated = sessionManager.sessionInfo.value.isAuthenticated
+        val discoveredHomeSubs = if (target.type == FeedType.HOME && isAuthenticated) HashSet<String>() else null
 
         for (child in children) {
             val childObj = child.asObjectOrNull() ?: continue
             val item = RedditClassifier.classifyPost(childObj, screenWidthPx) ?: continue
             items.add(item)
-            if (discoveredHomeSubs != null && item.subreddit.isNotBlank()) {
+            if (discoveredHomeSubs != null && item.userIsSubscriber && item.subreddit.isNotBlank()) {
                 discoveredHomeSubs.add(item.subredditKey)
             }
         }
@@ -229,38 +319,22 @@ class RedditRepository(
     suspend fun setSaved(item: ReelItem, save: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             val modhash = ensureModhash()
-            val endpoint = if (save) {
-                "https://www.reddit.com/api/save"
-            } else {
-                "https://www.reddit.com/api/unsave"
-            }
+            val apiPath = if (save) "/api/save" else "/api/unsave"
 
-            val body = FormBody.Builder()
+            val formBuilder = FormBody.Builder()
                 .add("id", item.fullname)
-                .add("uh", modhash)
-                .build()
-
-            val request = Request.Builder()
-                .url(endpoint)
-                .post(body)
-                .header("Accept", "application/json")
-                .build()
-
-            networkModule.getRedditClient().newCall(request).execute().use { res ->
-                if (res.code == 401 || res.code == 403) {
-                    sessionManager.markExpired("Sign in to save posts (HTTP ${res.code})")
-                    return@withContext Result.failure(
-                        RedditAuthException("Sign in to save posts (HTTP ${res.code})", res.code)
-                    )
-                }
-                if (!res.isSuccessful) {
-                    return@withContext Result.failure(
-                        IOException("Failed to ${if (save) "save" else "unsave"} post (HTTP ${res.code})")
-                    )
-                }
+                .add("api_type", "json")
+            if (modhash.isNotBlank()) {
+                formBuilder.add("uh", modhash)
             }
 
-            Result.success(Unit)
+            executeAuthenticatedPost(
+                apiPath = apiPath,
+                formBody = formBuilder.build(),
+                modhash = modhash,
+                authErrorMessage = "Sign in to save posts",
+                actionFailureMessage = "Failed to ${if (save) "save" else "unsave"} post"
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -302,46 +376,15 @@ class RedditRepository(
                 formBuilder.add("uh", modhash)
             }
 
-            val request = Request.Builder()
-                .url("https://www.reddit.com/api/subscribe")
-                .post(formBuilder.build())
-                .header("Accept", "application/json")
-                .build()
-
-            networkModule.getRedditClient().newCall(request).execute().use { res ->
-                if (res.code == 401 || res.code == 403) {
-                    sessionManager.markExpired("Sign in to join or follow (HTTP ${res.code})")
-                    return@withContext Result.failure(
-                        RedditAuthException("Sign in to join or follow (HTTP ${res.code})", res.code)
-                    )
-                }
-                if (!res.isSuccessful) {
-                    return@withContext Result.failure(
-                        IOException("Failed to ${if (subscribe) "join" else "leave"} $srName (HTTP ${res.code})")
-                    )
-                }
-
-                val resText = res.body?.string().orEmpty()
-                if (resText.isNotBlank()) {
-                    val errors = runCatching {
-                        json.parseToJsonElement(resText)
-                            .asObjectOrNull()
-                            ?.obj("json")
-                            ?.arr("errors")
-                    }.getOrNull()
-
-                    if (errors != null && errors.isNotEmpty()) {
-                        val detail = errors.mapNotNull { entry ->
-                            val arr = entry.asArrayOrNull()
-                            val msg = arr?.getOrNull(1) as? JsonPrimitive
-                            val code = arr?.getOrNull(0) as? JsonPrimitive
-                            msg?.content?.takeIf { it.isNotBlank() } ?: code?.content
-                        }.joinToString(", ")
-                        return@withContext Result.failure(
-                            IOException("Reddit API Error: ${detail.ifBlank { "Subscription failed" }}")
-                        )
-                    }
-                }
+            val postResult = executeAuthenticatedPost(
+                apiPath = "/api/subscribe",
+                formBody = formBuilder.build(),
+                modhash = modhash,
+                authErrorMessage = "Sign in to join or follow",
+                actionFailureMessage = "Failed to ${if (subscribe) "join" else "leave"} $srName"
+            )
+            if (postResult.isFailure) {
+                return@withContext postResult
             }
 
             val canonicalName = if (isUser && cleanName.startsWith("u_", ignoreCase = true)) {
@@ -370,6 +413,7 @@ class RedditRepository(
         try {
             var after: String? = null
             val collected = HashSet<String>()
+            var completedAllPages = false
 
             for (page in 0 until MAX_SUBSCRIPTION_PAGES) {
                 val url = buildString {
@@ -380,10 +424,13 @@ class RedditRepository(
                     }
                 }
 
-                val root = fetchJson(url).asObjectOrNull() ?: break
+                val root = fetchJson(url, isAuthEndpoint = true).asObjectOrNull() ?: break
                 val data = root.obj("data") ?: break
                 val children = data.arr("children").orEmpty()
-                if (children.isEmpty()) break
+                if (children.isEmpty()) {
+                    completedAllPages = true
+                    break
+                }
 
                 for (child in children) {
                     val displayName = child.asObjectOrNull()?.obj("data")?.str("display_name")
@@ -396,12 +443,18 @@ class RedditRepository(
                 }
 
                 after = data.strOrNull("after")?.takeIf { !it.equals("null", ignoreCase = true) }
-                if (after == null) break
+                if (after == null) {
+                    completedAllPages = true
+                    break
+                }
             }
 
-            if (collected.isNotEmpty()) {
+            if (completedAllPages) {
+                localStore.replaceJoinedTargets(collected)
+                DebugLogger.log(TAG, "Synced ${collected.size} user subscriptions (replaced)")
+            } else if (collected.isNotEmpty()) {
                 localStore.mergeJoinedTargets(collected)
-                DebugLogger.log(TAG, "Synced ${collected.size} user subscriptions")
+                DebugLogger.log(TAG, "Synced ${collected.size} user subscriptions (merged partial)")
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -419,12 +472,12 @@ class RedditRepository(
             val isSubscribed: Boolean? = when (target.type) {
                 FeedType.HOME -> null
                 FeedType.SUBREDDIT -> {
-                    val url = "https://www.reddit.com/r/${urlEncode(clean)}/about.json"
+                    val url = "https://www.reddit.com/r/${encodePathSegment(clean)}/about.json"
                     val data = fetchJson(url).asObjectOrNull()?.obj("data")
                     data?.boolOrNull("user_is_subscriber")
                 }
                 FeedType.USER -> {
-                    val url = "https://www.reddit.com/user/${urlEncode(clean)}/about.json"
+                    val url = "https://www.reddit.com/user/${encodePathSegment(clean)}/about.json"
                     val subMeta = fetchJson(url).asObjectOrNull()?.obj("data")?.obj("subreddit")
                     subMeta?.boolOrNull("user_is_subscriber")
                 }
@@ -480,8 +533,9 @@ class RedditRepository(
 
         val withoutQuery = cleanPermalink.substringBefore('?').substringBefore('#').trimEnd('/')
         val baseUrl = when {
-            withoutQuery.startsWith("http://", ignoreCase = true) ||
-                withoutQuery.startsWith("https://", ignoreCase = true) -> withoutQuery
+            withoutQuery.startsWith("http://", ignoreCase = true) ->
+                "https://" + withoutQuery.substring(7)
+            withoutQuery.startsWith("https://", ignoreCase = true) -> withoutQuery
             withoutQuery.startsWith("/") -> "https://www.reddit.com$withoutQuery"
             else -> "https://www.reddit.com/$withoutQuery"
         }
@@ -496,7 +550,7 @@ class RedditRepository(
         val commentsListing = listings.getOrNull(1)?.asObjectOrNull() ?: return@withContext emptyList()
         val children = commentsListing.obj("data")?.arr("children").orEmpty()
 
-        parseCommentList(children, fallbackDepth = 0)
+        parseCommentList(children, fallbackDepth = 0, seenIds = HashSet())
     }
 
     private fun buildFeedUrl(
@@ -512,7 +566,7 @@ class RedditRepository(
             val cleanUser = target.cleanValue
             return buildString {
                 append("https://old.reddit.com/user/")
-                append(urlEncode(cleanUser))
+                append(encodePathSegment(cleanUser))
                 append("/submitted/.json?limit=")
                 append(limit)
                 append("&raw_json=1&sort=")
@@ -533,10 +587,10 @@ class RedditRepository(
                 val cleanSub = target.cleanValue
                 buildString {
                     append("/r/")
-                    append(urlEncode(cleanSub))
+                    append(encodePathSegment(cleanSub))
                     if (effectiveSort != SortOption.HOT) {
                         append('/')
-                        append(urlEncode(effectiveSort.apiValue))
+                        append(encodePathSegment(effectiveSort.apiValue))
                     }
                 }
             }
@@ -599,7 +653,8 @@ class RedditRepository(
 
     private fun parseCommentList(
         children: List<JsonElement>,
-        fallbackDepth: Int
+        fallbackDepth: Int,
+        seenIds: MutableSet<String> = HashSet()
     ): List<CommentNode> {
         val nodes = ArrayList<CommentNode>(children.size)
         for (child in children) {
@@ -608,7 +663,7 @@ class RedditRepository(
             val data = childObj.obj("data") ?: continue
 
             val id = data.str("id")
-            if (id.isBlank()) continue
+            if (id.isBlank() || !seenIds.add(id)) continue
 
             val depth = data.intOrNull("depth") ?: fallbackDepth
 
@@ -616,7 +671,7 @@ class RedditRepository(
             val repliesObj = data["replies"] as? JsonObject
             val replyChildren = repliesObj?.obj("data")?.arr("children").orEmpty()
             val nestedReplies = if (replyChildren.isNotEmpty()) {
-                parseCommentList(replyChildren, fallbackDepth = depth + 1)
+                parseCommentList(replyChildren, fallbackDepth = depth + 1, seenIds = seenIds)
             } else {
                 emptyList()
             }
@@ -642,21 +697,153 @@ class RedditRepository(
         return nodes
     }
 
+    private fun executeAuthenticatedPost(
+        apiPath: String,
+        formBody: FormBody,
+        modhash: String,
+        authErrorMessage: String,
+        actionFailureMessage: String
+    ): Result<Unit> {
+        val hosts = listOf("https://www.reddit.com", "https://old.reddit.com")
+        var lastError: Throwable? = null
+
+        for ((index, host) in hosts.withIndex()) {
+            val isPrimary = index == 0
+            val requestBuilder = Request.Builder()
+                .url("$host$apiPath")
+                .post(formBody)
+                .header("Accept", "application/json")
+                .header("Origin", host)
+                .header("Referer", "$host/")
+            if (modhash.isNotBlank()) {
+                requestBuilder.header("X-Modhash", modhash)
+            }
+
+            try {
+                networkModule.getRedditClient().newCall(requestBuilder.build()).execute().use { res ->
+                    val code = res.code
+                    val resText = res.body?.string().orEmpty()
+                    val redirectedToLogin = isLoginRedirect(res, resText)
+                    val isHtml = looksLikeHtml(res, resText)
+
+                    val shouldFallback = isPrimary && (
+                        code == 401 || code == 403 || code == 404 || code >= 500 || isHtml || redirectedToLogin
+                    )
+                    if (shouldFallback) {
+                        DebugLogger.log(
+                            TAG,
+                            "POST $host$apiPath returned HTTP $code (html=$isHtml, loginRedirect=$redirectedToLogin), falling back to old.reddit.com"
+                        )
+                        return@use
+                    }
+
+                    if (code == 401 || code == 403 || redirectedToLogin || isHtml) {
+                        val authCode = if (code == 401 || code == 403) code else 401
+                        sessionManager.markExpired("$authErrorMessage (HTTP $authCode)")
+                        return Result.failure(
+                            RedditAuthException("$authErrorMessage (HTTP $authCode)", authCode)
+                        )
+                    }
+
+                    if (!res.isSuccessful) {
+                        return Result.failure(IOException("$actionFailureMessage (HTTP $code)"))
+                    }
+
+                    if (resText.isNotBlank()) {
+                        val parsedObj = runCatching {
+                            json.parseToJsonElement(resText).asObjectOrNull()
+                        }.getOrNull()
+                        val errors = parsedObj?.obj("json")?.arr("errors")
+                        if (errors != null && errors.isNotEmpty()) {
+                            val errCodes = mutableListOf<String>()
+                            val detail = errors.mapNotNull { entry ->
+                                val arr = entry.asArrayOrNull()
+                                val errCode = (arr?.getOrNull(0) as? JsonPrimitive)?.content.orEmpty()
+                                val errMsg = (arr?.getOrNull(1) as? JsonPrimitive)?.content.orEmpty()
+                                if (errCode.isNotBlank()) errCodes.add(errCode.uppercase(Locale.US))
+                                errMsg.takeIf { it.isNotBlank() } ?: errCode.takeIf { it.isNotBlank() }
+                            }.joinToString(", ")
+
+                            if (errCodes.any { it == "USER_REQUIRED" || it == "WRONG_PASSWORD" || it == "BAD_MODHASH" }) {
+                                if (isPrimary) {
+                                    DebugLogger.log(
+                                        TAG,
+                                        "POST $host$apiPath returned auth error ($detail), falling back to old.reddit.com"
+                                    )
+                                    return@use
+                                }
+                                sessionManager.markExpired("$authErrorMessage ($detail)")
+                                return Result.failure(
+                                    RedditAuthException("$authErrorMessage ($detail)", 401)
+                                )
+                            }
+                            return Result.failure(
+                                IOException("Reddit API Error: ${detail.ifBlank { actionFailureMessage }}")
+                            )
+                        }
+                    }
+
+                    return Result.success(Unit)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastError = t
+                if (isPrimary) {
+                    DebugLogger.error(TAG, "POST $host$apiPath failed, trying fallback", t)
+                } else {
+                    return Result.failure(t)
+                }
+            }
+        }
+
+        return Result.failure(lastError ?: IOException(actionFailureMessage))
+    }
+
     private suspend fun ensureModhash(): String {
         sessionManager.getModhash()?.takeIf { it.isNotBlank() }?.let { return it }
-        return try {
-            val root = fetchJson("https://www.reddit.com/api/me.json").asObjectOrNull()
-            val data = root?.obj("data")
-            val modhash = data?.str("modhash").orEmpty()
-            if (modhash.isNotBlank()) {
-                sessionManager.updateModhashIfPresent(modhash)
+        val endpoints = listOf(
+            "https://www.reddit.com/api/me.json",
+            "https://old.reddit.com/api/me.json"
+        )
+        for (endpoint in endpoints) {
+            try {
+                val root = fetchJson(
+                    endpoint,
+                    isAuthEndpoint = false,
+                    markExpiredOnAuthError = false
+                ).asObjectOrNull()
+                val modhash = root?.obj("data")?.str("modhash").orEmpty()
+                if (modhash.isNotBlank()) {
+                    sessionManager.updateModhashIfPresent(modhash)
+                    return modhash
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Best-effort modhash lookup; let executeAuthenticatedPost handle actual auth failure
             }
-            modhash
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            ""
         }
+        return ""
+    }
+
+    private fun looksLikeHtml(res: Response, body: String): Boolean {
+        val contentType = res.header("Content-Type").orEmpty().lowercase(Locale.US)
+        if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
+            return true
+        }
+        return body.trimStart().startsWith("<")
+    }
+
+    private fun isLoginRedirect(res: Response, body: String): Boolean {
+        val finalPath = res.request.url.encodedPath.lowercase(Locale.US)
+        if (finalPath.contains("/login") || finalPath.contains("/account/login")) {
+            return true
+        }
+        val lowerSnippet = body.take(2048).lowercase(Locale.US)
+        return lowerSnippet.contains("action=\"/login") ||
+            lowerSnippet.contains("/login?") ||
+            lowerSnippet.contains("reddit.com/login")
     }
 
     private fun executeGet(url: String): Response {
@@ -673,15 +860,17 @@ class RedditRepository(
         return url.trim().replace(DOUBLE_SLASH_REGEX, "$1/")
     }
 
-    private fun appendQueryParams(url: String): String {
+    private fun appendQueryParams(url: String, bustCache: Boolean = false): String {
         val sb = StringBuilder(url)
         if (!url.contains("raw_json=1")) {
             sb.append(if (sb.indexOf("?") >= 0) "&" else "?")
             sb.append("raw_json=1")
         }
-        sb.append(if (sb.indexOf("?") >= 0) "&" else "?")
-        sb.append("_t=")
-        sb.append(System.currentTimeMillis())
+        if (bustCache) {
+            sb.append(if (sb.indexOf("?") >= 0) "&" else "?")
+            sb.append("_t=")
+            sb.append(System.currentTimeMillis())
+        }
         return sb.toString()
     }
 
@@ -694,6 +883,9 @@ class RedditRepository(
             else -> null
         }
     }
+
+    private fun encodePathSegment(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     private fun urlEncode(value: String): String = URLEncoder.encode(value, "UTF-8")
 }

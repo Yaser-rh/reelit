@@ -9,14 +9,15 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.IOException
@@ -45,47 +46,84 @@ class LocalStore(context: Context) {
     private val dataStore = context.applicationContext.reelitPrefsDataStore
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
+    private val initialLoadComplete = CompletableDeferred<Unit>()
 
     @Volatile
     private var seenIdLookup: Set<String> = emptySet()
 
-    private val safePreferences = dataStore.data.catch { err ->
-        if (err is IOException) {
-            DebugLogger.error(TAG, "Error reading DataStore preferences", err)
-            emit(emptyPreferences())
-        } else {
-            throw err
+    private val _isMuted = MutableStateFlow(false)
+    val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
+
+    private val _dohEnabled = MutableStateFlow(false)
+    val dohEnabled: StateFlow<Boolean> = _dohEnabled.asStateFlow()
+
+    private val _seenIds = MutableStateFlow<List<String>>(emptyList())
+    val seenIds: StateFlow<List<String>> = _seenIds.asStateFlow()
+
+    private val _recentSubreddits = MutableStateFlow<List<String>>(emptyList())
+    val recentSubreddits: StateFlow<List<String>> = _recentSubreddits.asStateFlow()
+
+    private val _joinedTargets = MutableStateFlow<Set<String>>(emptySet())
+    val joinedTargets: StateFlow<Set<String>> = _joinedTargets.asStateFlow()
+
+    init {
+        scope.launch {
+            var initialized = false
+            var lastSeenIdsRaw: String? = null
+            var lastRecentSubsRaw: String? = null
+            var lastJoinedRaw: Set<String>? = null
+
+            try {
+                dataStore.data
+                    .catch { err ->
+                        if (err is IOException) {
+                            DebugLogger.error(TAG, "Error reading DataStore preferences", err)
+                            emit(emptyPreferences())
+                        } else {
+                            throw err
+                        }
+                    }
+                    .collect { prefs ->
+                        _isMuted.value = prefs[KEY_IS_MUTED] ?: false
+                        _dohEnabled.value = prefs[KEY_DOH_ENABLED] ?: false
+
+                        val seenIdsRaw = prefs[KEY_SEEN_IDS_JSON]
+                        if (!initialized || seenIdsRaw != lastSeenIdsRaw) {
+                            lastSeenIdsRaw = seenIdsRaw
+                            val decodedSeen = decodeStringList(seenIdsRaw)
+                            seenIdLookup = decodedSeen.toHashSet()
+                            _seenIds.value = decodedSeen
+                        }
+
+                        val recentSubsRaw = prefs[KEY_RECENT_SUBS_JSON]
+                        if (!initialized || recentSubsRaw != lastRecentSubsRaw) {
+                            lastRecentSubsRaw = recentSubsRaw
+                            _recentSubreddits.value = decodeStringList(recentSubsRaw)
+                        }
+
+                        val joinedRaw = prefs[KEY_JOINED_TARGETS]
+                        if (!initialized || joinedRaw != lastJoinedRaw) {
+                            lastJoinedRaw = joinedRaw
+                            _joinedTargets.value = joinedRaw
+                                ?.map { it.lowercase(Locale.US) }
+                                ?.toSet()
+                                ?: emptySet()
+                        }
+
+                        if (!initialized) {
+                            initialized = true
+                            initialLoadComplete.complete(Unit)
+                        }
+                    }
+            } finally {
+                initialLoadComplete.complete(Unit)
+            }
         }
     }
 
-    val isMuted: StateFlow<Boolean> = safePreferences
-        .map { prefs -> prefs[KEY_IS_MUTED] ?: false }
-        .stateIn(scope, SharingStarted.Eagerly, false)
-
-    val dohEnabled: StateFlow<Boolean> = safePreferences
-        .map { prefs -> prefs[KEY_DOH_ENABLED] ?: false }
-        .stateIn(scope, SharingStarted.Eagerly, false)
-
-    val seenIds: StateFlow<List<String>> = safePreferences
-        .map { prefs ->
-            val decoded = decodeStringList(prefs[KEY_SEEN_IDS_JSON])
-            seenIdLookup = decoded.toHashSet()
-            decoded
-        }
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
-
-    val recentSubreddits: StateFlow<List<String>> = safePreferences
-        .map { prefs -> decodeStringList(prefs[KEY_RECENT_SUBS_JSON]) }
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
-
-    val joinedTargets: StateFlow<Set<String>> = safePreferences
-        .map { prefs ->
-            prefs[KEY_JOINED_TARGETS]
-                ?.map { it.lowercase(Locale.US) }
-                ?.toSet()
-                ?: emptySet()
-        }
-        .stateIn(scope, SharingStarted.Eagerly, emptySet())
+    suspend fun awaitLoaded() {
+        initialLoadComplete.await()
+    }
 
     suspend fun setMuted(muted: Boolean) {
         dataStore.edit { prefs ->
@@ -191,6 +229,20 @@ class LocalStore(context: Context) {
             val next = current + normalized
             if (next.size != current.size) {
                 prefs[KEY_JOINED_TARGETS] = next
+            }
+        }
+    }
+
+    suspend fun replaceJoinedTargets(keys: Collection<String>) {
+        val normalized = keys.mapNotNull { raw ->
+            raw.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }
+        }.toSet()
+
+        dataStore.edit { prefs ->
+            if (normalized.isEmpty()) {
+                prefs.remove(KEY_JOINED_TARGETS)
+            } else {
+                prefs[KEY_JOINED_TARGETS] = normalized
             }
         }
     }

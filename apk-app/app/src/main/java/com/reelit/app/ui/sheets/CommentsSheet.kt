@@ -44,9 +44,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.reelit.app.data.CommentNode
@@ -55,6 +62,10 @@ import com.reelit.app.data.ReelitFormatters
 import com.reelit.app.ui.theme.ReelitColors
 
 private const val MAX_VISUAL_DEPTH = 5
+private val QUOTE_PREFIX_REGEX = Regex("^\\s*(?:>\\s?)+")
+private val INLINE_MARKDOWN_REGEX = Regex(
+    """`([^`\n]+)`|\[([^\]\n]+)]\(([^)\s]+)\)|\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*|\*\*(?!\s)(.+?)(?<!\s)\*\*|~~([^~\n]+)~~|(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)"""
+)
 
 private data class FlattenedComment(
     val node: CommentNode,
@@ -80,6 +91,7 @@ fun CommentsSheet(
         flattenCommentTree(
             nodes = comments,
             collapsedIds = collapsedIds,
+            seenIds = HashSet(),
             out = this
         )
     }
@@ -232,10 +244,7 @@ fun CommentsSheet(
                                     onToggleCollapse = {
                                         collapsedIds[entry.node.id] = !entry.isCollapsed
                                     },
-                                    onOpenAuthor = { author ->
-                                        onOpenAuthor(author)
-                                        onDismiss()
-                                    }
+                                    onOpenAuthor = onOpenAuthor
                                 )
                             }
                         }
@@ -406,8 +415,11 @@ private fun CommentItemRow(
 
                     if (node.body.isNotBlank()) {
                         Spacer(modifier = Modifier.height(4.dp))
+                        val formattedBody = remember(node.id, node.body) {
+                            renderCommentMarkdown(node.body)
+                        }
                         Text(
-                            text = node.body.trim(),
+                            text = formattedBody,
                             color = ReelitColors.TextPrimary.copy(alpha = 0.92f),
                             fontSize = 14.sp,
                             lineHeight = 20.sp
@@ -450,9 +462,11 @@ private fun CommentBadgePill(
 private fun flattenCommentTree(
     nodes: List<CommentNode>,
     collapsedIds: Map<String, Boolean>,
+    seenIds: MutableSet<String>,
     out: MutableList<FlattenedComment>
 ) {
     for (node in nodes) {
+        if (!seenIds.add(node.id)) continue
         val isCollapsed = collapsedIds[node.id] == true
         val hiddenCount = if (isCollapsed) countAllReplies(node) else 0
         out.add(
@@ -466,6 +480,7 @@ private fun flattenCommentTree(
             flattenCommentTree(
                 nodes = node.replies,
                 collapsedIds = collapsedIds,
+                seenIds = seenIds,
                 out = out
             )
         }
@@ -478,4 +493,111 @@ private fun countAllReplies(node: CommentNode): Int {
         total += 1 + countAllReplies(reply)
     }
     return total
+}
+
+private fun renderCommentMarkdown(raw: String): AnnotatedString = buildAnnotatedString {
+    val normalized = raw.replace("\r\n", "\n").trim()
+    val lines = normalized.split('\n')
+    lines.forEachIndexed { index, line ->
+        if (index > 0) append('\n')
+        val quoteMatch = QUOTE_PREFIX_REGEX.find(line)
+        if (quoteMatch != null) {
+            val quoteBody = line.substring(quoteMatch.range.last + 1)
+            withStyle(SpanStyle(color = ReelitColors.OrangeBadgeText)) {
+                append("▎ ")
+            }
+            withStyle(
+                SpanStyle(
+                    color = ReelitColors.TextSecondary,
+                    fontStyle = FontStyle.Italic
+                )
+            ) {
+                appendInlineMarkdown(quoteBody)
+            }
+        } else {
+            appendInlineMarkdown(line)
+        }
+    }
+}
+
+private fun AnnotatedString.Builder.appendInlineMarkdown(
+    text: String,
+    depth: Int = 0
+) {
+    if (depth >= 3 || text.isEmpty()) {
+        append(text)
+        return
+    }
+    var cursor = 0
+    for (match in INLINE_MARKDOWN_REGEX.findAll(text)) {
+        if (match.range.first > cursor) {
+            append(text.substring(cursor, match.range.first))
+        }
+        val code = match.groups[1]?.value
+        val linkText = match.groups[2]?.value
+        val boldItalic = match.groups[4]?.value
+        val bold = match.groups[5]?.value
+        val strike = match.groups[6]?.value
+        val italic = match.groups[7]?.value
+
+        when {
+            code != null -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                        background = ReelitColors.GlassBg,
+                        color = ReelitColors.TextPrimary
+                    )
+                ) {
+                    append(code)
+                }
+            }
+            linkText != null -> {
+                withStyle(
+                    SpanStyle(
+                        color = ReelitColors.DownloadBlue,
+                        textDecoration = TextDecoration.Underline
+                    )
+                ) {
+                    appendInlineMarkdown(linkText, depth + 1)
+                }
+            }
+            boldItalic != null -> {
+                withStyle(
+                    SpanStyle(
+                        fontWeight = FontWeight.Bold,
+                        fontStyle = FontStyle.Italic
+                    )
+                ) {
+                    appendInlineMarkdown(boldItalic, depth + 1)
+                }
+            }
+            bold != null -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    appendInlineMarkdown(bold, depth + 1)
+                }
+            }
+            strike != null -> {
+                withStyle(
+                    SpanStyle(
+                        textDecoration = TextDecoration.LineThrough,
+                        color = ReelitColors.TextMuted
+                    )
+                ) {
+                    appendInlineMarkdown(strike, depth + 1)
+                }
+            }
+            italic != null -> {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    appendInlineMarkdown(italic, depth + 1)
+                }
+            }
+            else -> append(match.value)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < text.length) {
+        append(text.substring(cursor))
+    }
 }
