@@ -2,7 +2,7 @@
 
 A pure native Android app (**Kotlin + Jetpack Compose + AndroidX Media3/ExoPlayer + OkHttp + Coil 3**) that delivers full feature parity with the Reelit Web App — with zero browser or extension setup, hardware-accelerated video pre-buffering, encrypted WebView cookie login, optional DNS-over-HTTPS ISP bypass, in-app Reddit comments, and native audio-muxed MP4 downloads.
 
-- **Direct APK Download:** 👉 **[Download `reelit-release.apk` (Latest Release)](https://github.com/Yaser-rh/reelit/releases/latest/download/reelit-release.apk)**
+- **Direct APK Download (2.8 MB, signed):** 👉 **[Download `reelit-release.apk`](https://github.com/Yaser-rh/reelit/raw/main/apk-app/reelit-release.apk)**
 - **Full Implementation Blueprint:** **[`ANDROID_IMPLEMENTATION_PLAN.md`](./ANDROID_IMPLEMENTATION_PLAN.md)**
 - **Requirements:** Android 8.0+ (`minSdk = 26`, `targetSdk = 35`)
 
@@ -30,7 +30,7 @@ A pure native Android app (**Kotlin + Jetpack Compose + AndroidX Media3/ExoPlaye
 
 ## 📲 Installing the APK on Android
 
-1. Download **`reelit-release.apk`** from the **[Latest GitHub Release](https://github.com/Yaser-rh/reelit/releases/latest)**.
+1. Download **`reelit-release.apk`** directly: 👉 **[reelit-release.apk](https://github.com/Yaser-rh/reelit/raw/main/apk-app/reelit-release.apk)**
 2. Open the downloaded `.apk` file on your Android phone (allow *"Install unknown apps"* for your browser/file manager if prompted).
 3. Launch **Reelit**:
    - Browse `r/Popular` right away in Guest Mode, or

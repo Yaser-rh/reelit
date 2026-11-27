@@ -14,7 +14,7 @@ This repository contains **two complete editions** of Reelit:
 ## ⚡ Quick Start
 
 ### 1. Native Android APK (`apk-app/`)
-- **Direct APK Download:** 👉 **[Download `reelit-release.apk` (Latest Release)](https://github.com/Yaser-rh/reelit/releases/latest/download/reelit-release.apk)**
+- **Direct APK Download (2.8 MB, signed):** 👉 **[Download `reelit-release.apk`](https://github.com/Yaser-rh/reelit/raw/main/apk-app/reelit-release.apk)**
 - Install the APK on your Android phone (Android 8.0+), open **Reelit**, and tap the top-right **Reelit logo → Sign In with Reddit** (or browse public feeds in Guest Mode).
 - Full setup, architecture, and local build instructions: **[`apk-app/README.md`](./apk-app/README.md)**
 
